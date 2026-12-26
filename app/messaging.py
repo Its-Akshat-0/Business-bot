@@ -27,8 +27,9 @@ async def send_whatsapp_text(
     phone_number_id: str | None = None,
 ) -> dict[str, Any]:
     """Send a plain text message via the WhatsApp Cloud API."""
-    target_phone_id = phone_number_id or settings.whatsapp_phone_number_id
-    if not settings.whatsapp_access_token or not target_phone_id:
+    token = settings.whatsapp_access_token.strip()
+    target_phone_id = (phone_number_id or settings.whatsapp_phone_number_id).strip()
+    if not token or not target_phone_id:
         raise MessagingError(
             "WhatsApp credentials missing (WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID)."
         )
@@ -38,7 +39,7 @@ async def send_whatsapp_text(
         f"/{target_phone_id}/messages"
     )
     headers = {
-        "Authorization": f"Bearer {settings.whatsapp_access_token}",
+        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
     payload = {
@@ -80,13 +81,14 @@ async def send_instagram_text(
     body: str,
 ) -> dict[str, Any]:
     """Send a plain text DM via the Instagram API with Instagram Login."""
-    if not settings.instagram_access_token:
+    token = settings.instagram_access_token.strip()
+    if not token:
         raise MessagingError("Instagram credentials missing (INSTAGRAM_ACCESS_TOKEN).")
 
     base_url = settings.instagram_graph_base_url.rstrip("/")
     url = f"{base_url}/{settings.meta_graph_api_version}/me/messages"
     headers = {
-        "Authorization": f"Bearer {settings.instagram_access_token}",
+        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
     payload = {

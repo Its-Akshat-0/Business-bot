@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.config import Settings, get_settings
 from app.dispatcher import ChatDispatcher, MessageDeduplicator
+from app.graph import BotEngine
 from app.handlers import handle_event
 from app.webhooks import (
     Platform,
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 def create_app(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
+    bot_engine: BotEngine | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI app (injectable for tests)."""
     resolved_settings = settings or get_settings()
@@ -44,19 +46,21 @@ def create_app(
             if http_client is not None
             else httpx.AsyncClient(timeout=resolved_settings.http_timeout_seconds)
         )
+        engine = bot_engine if bot_engine is not None else BotEngine(settings=resolved_settings)
         deduplicator = MessageDeduplicator(
             max_entries=resolved_settings.dedup_max_entries,
             ttl_seconds=resolved_settings.dedup_ttl_seconds,
         )
 
         async def _dispatch_handler(event):
-            await handle_event(event, resolved_settings, client)
+            await handle_event(event, resolved_settings, client, bot_engine=engine)
 
         dispatcher = ChatDispatcher(handler=_dispatch_handler, deduplicator=deduplicator)
         application.state.settings = resolved_settings
         application.state.http_client = client
+        application.state.bot_engine = engine
         application.state.dispatcher = dispatcher
-        logger.info("LumiRaptors chatbot started (Milestone 1 webhook baseline)")
+        logger.info("LumiRaptors chatbot started (Milestone 2 knowledge Q&A)")
         try:
             yield
         finally:

@@ -14,8 +14,27 @@ import pytest
 
 from app.config import Settings
 from app.dispatcher import ChatDispatcher, MessageDeduplicator
+from app.graph import BotEngine
 from app.main import create_app
 from app.webhooks import IncomingEvent, verify_webhook_signature
+
+
+class _EchoFakeLLM:
+    """Minimal async fake LLM for webhook plumbing tests."""
+
+    async def ainvoke(self, messages: list[Any]) -> Any:
+        user_msg = str(messages[-1].content)
+        payload = {
+            "reply": f'Received: "{user_msg}"',
+            "intent": "faq",
+            "needs_handover": False,
+            "language": "en",
+        }
+        return type("Resp", (), {"content": json.dumps(payload)})()
+
+
+def _make_bot_engine(settings: Settings) -> BotEngine:
+    return BotEngine(settings=settings, llm=_EchoFakeLLM())
 
 TEST_VERIFY_TOKEN = "test-verify-token-abc"
 TEST_META_SECRET = "super-secret-meta-value-never-log"
@@ -204,7 +223,12 @@ async def test_whatsapp_signature_verification_and_reply(
 ) -> None:
     recorded: list[httpx.Request] = []
     mock_http = _build_mock_client(recorded)
-    app = create_app(settings=_make_settings(), http_client=mock_http)
+    settings = _make_settings()
+    app = create_app(
+        settings=settings,
+        http_client=mock_http,
+        bot_engine=_make_bot_engine(settings),
+    )
     payload_bytes = json.dumps(_wa_text_payload()).encode("utf-8")
 
     with caplog.at_level(logging.INFO):
@@ -255,7 +279,12 @@ async def test_whatsapp_signature_verification_and_reply(
 async def test_whatsapp_ignores_statuses_and_duplicates() -> None:
     recorded: list[httpx.Request] = []
     mock_http = _build_mock_client(recorded)
-    app = create_app(settings=_make_settings(), http_client=mock_http)
+    settings = _make_settings()
+    app = create_app(
+        settings=settings,
+        http_client=mock_http,
+        bot_engine=_make_bot_engine(settings),
+    )
 
     status_payload = json.dumps(
         {
@@ -311,7 +340,12 @@ async def test_instagram_tries_both_secrets_and_logs_which_matched(
 ) -> None:
     recorded: list[httpx.Request] = []
     mock_http = _build_mock_client(recorded)
-    app = create_app(settings=_make_settings(), http_client=mock_http)
+    settings = _make_settings()
+    app = create_app(
+        settings=settings,
+        http_client=mock_http,
+        bot_engine=_make_bot_engine(settings),
+    )
     payload_bytes = json.dumps(_ig_text_payload(mid="ig.mid.100")).encode("utf-8")
 
     with caplog.at_level(logging.INFO):
@@ -361,7 +395,12 @@ def test_whatsapp_does_not_accept_instagram_secret() -> None:
 async def test_instagram_ignores_echo_and_self_events() -> None:
     recorded: list[httpx.Request] = []
     mock_http = _build_mock_client(recorded)
-    app = create_app(settings=_make_settings(), http_client=mock_http)
+    settings = _make_settings()
+    app = create_app(
+        settings=settings,
+        http_client=mock_http,
+        bot_engine=_make_bot_engine(settings),
+    )
 
     echo_bytes = json.dumps(_ig_text_payload(mid="ig.echo.1", is_echo=True)).encode(
         "utf-8"
@@ -425,7 +464,12 @@ async def test_per_chat_fifo_ordering() -> None:
 async def test_api_failure_handled_gracefully() -> None:
     recorded: list[httpx.Request] = []
     mock_http = _build_mock_client(recorded, status_code=500)
-    app = create_app(settings=_make_settings(), http_client=mock_http)
+    settings = _make_settings()
+    app = create_app(
+        settings=settings,
+        http_client=mock_http,
+        bot_engine=_make_bot_engine(settings),
+    )
 
     p1 = json.dumps(_wa_text_payload(message_id="wamid.FAIL1")).encode("utf-8")
     p2 = json.dumps(_wa_text_payload(message_id="wamid.FAIL2")).encode("utf-8")
@@ -456,7 +500,12 @@ async def test_api_failure_handled_gracefully() -> None:
 async def test_whatsapp_non_text_message_gets_friendly_reply() -> None:
     recorded: list[httpx.Request] = []
     mock_http = _build_mock_client(recorded)
-    app = create_app(settings=_make_settings(), http_client=mock_http)
+    settings = _make_settings()
+    app = create_app(
+        settings=settings,
+        http_client=mock_http,
+        bot_engine=_make_bot_engine(settings),
+    )
 
     payload = {
         "object": "whatsapp_business_account",
