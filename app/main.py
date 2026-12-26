@@ -1,0 +1,167 @@
+"""FastAPI application entry point for the LumiRaptors chatbot."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
+
+from app.config import Settings, get_settings
+from app.dispatcher import ChatDispatcher, MessageDeduplicator
+from app.handlers import handle_event
+from app.webhooks import (
+    Platform,
+    parse_instagram_events,
+    parse_whatsapp_events,
+    verify_webhook_signature,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+def create_app(
+    settings: Settings | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> FastAPI:
+    """Create and configure the FastAPI app (injectable for tests)."""
+    resolved_settings = settings or get_settings()
+    owns_client = http_client is None
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        client = (
+            http_client
+            if http_client is not None
+            else httpx.AsyncClient(timeout=resolved_settings.http_timeout_seconds)
+        )
+        deduplicator = MessageDeduplicator(
+            max_entries=resolved_settings.dedup_max_entries,
+            ttl_seconds=resolved_settings.dedup_ttl_seconds,
+        )
+
+        async def _dispatch_handler(event):
+            await handle_event(event, resolved_settings, client)
+
+        dispatcher = ChatDispatcher(handler=_dispatch_handler, deduplicator=deduplicator)
+        application.state.settings = resolved_settings
+        application.state.http_client = client
+        application.state.dispatcher = dispatcher
+        logger.info("LumiRaptors chatbot started (Milestone 1 webhook baseline)")
+        try:
+            yield
+        finally:
+            await dispatcher.wait_idle()
+            if owns_client:
+                await client.aclose()
+            logger.info("LumiRaptors chatbot stopped")
+
+    application = FastAPI(
+        title="LumiRaptors WhatsApp & Instagram Chatbot",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    @application.get("/health")
+    async def health() -> dict[str, str]:
+        """Lightweight liveness check. Must NEVER touch the database."""
+        return {"status": "ok"}
+
+    def _verify_challenge(
+        mode: str | None,
+        token: str | None,
+        challenge: str | None,
+        platform: Platform,
+    ) -> PlainTextResponse:
+        expected_token = resolved_settings.meta_verify_token
+        if not expected_token:
+            logger.error("META_VERIFY_TOKEN is not configured")
+            raise HTTPException(status_code=503, detail="Verify token not configured")
+
+        if (
+            mode == "subscribe"
+            and token is not None
+            and challenge is not None
+            and hmac.compare_digest(token, expected_token)
+        ):
+            logger.info("Webhook verified for platform=%s", platform)
+            return PlainTextResponse(content=challenge, status_code=200)
+
+        logger.warning("Webhook verification failed for platform=%s", platform)
+        raise HTTPException(status_code=403, detail="Verification failed")
+
+    async def _receive_webhook(request: Request, platform: Platform) -> JSONResponse:
+        raw_body = await request.body()
+        sig_header = request.headers.get("X-Hub-Signature-256")
+        valid, _matched_secret = verify_webhook_signature(
+            raw_body=raw_body,
+            signature_header=sig_header,
+            platform=platform,
+            meta_app_secret=resolved_settings.meta_app_secret,
+            instagram_app_secret=resolved_settings.instagram_app_secret,
+        )
+        if not valid:
+            raise HTTPException(status_code=403, detail="Invalid signature")
+
+        try:
+            payload = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON payload must be an object")
+
+        events = (
+            parse_whatsapp_events(payload)
+            if platform == "whatsapp"
+            else parse_instagram_events(payload)
+        )
+
+        dispatcher: ChatDispatcher = request.app.state.dispatcher
+        accepted = 0
+        for event in events:
+            if dispatcher.enqueue(event):
+                accepted += 1
+
+        return JSONResponse(
+            content={"status": "ok", "queued": accepted},
+            status_code=200,
+        )
+
+    @application.get("/webhook/whatsapp")
+    async def verify_whatsapp_webhook(
+        hub_mode: str | None = Query(default=None, alias="hub.mode"),
+        hub_verify_token: str | None = Query(default=None, alias="hub.verify_token"),
+        hub_challenge: str | None = Query(default=None, alias="hub.challenge"),
+    ) -> PlainTextResponse:
+        return _verify_challenge(hub_mode, hub_verify_token, hub_challenge, "whatsapp")
+
+    @application.post("/webhook/whatsapp")
+    async def receive_whatsapp_webhook(request: Request) -> JSONResponse:
+        return await _receive_webhook(request, "whatsapp")
+
+    @application.get("/webhook/instagram")
+    async def verify_instagram_webhook(
+        hub_mode: str | None = Query(default=None, alias="hub.mode"),
+        hub_verify_token: str | None = Query(default=None, alias="hub.verify_token"),
+        hub_challenge: str | None = Query(default=None, alias="hub.challenge"),
+    ) -> PlainTextResponse:
+        return _verify_challenge(hub_mode, hub_verify_token, hub_challenge, "instagram")
+
+    @application.post("/webhook/instagram")
+    async def receive_instagram_webhook(request: Request) -> JSONResponse:
+        return await _receive_webhook(request, "instagram")
+
+    return application
+
+
+app = create_app()

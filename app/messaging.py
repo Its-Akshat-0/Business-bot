@@ -1,0 +1,117 @@
+"""Outbound messaging clients for WhatsApp Cloud API and Instagram Messaging API.
+
+Never logs access tokens or Authorization headers.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import httpx
+
+from app.config import Settings
+
+logger = logging.getLogger(__name__)
+
+
+class MessagingError(RuntimeError):
+    """Raised when sending an outbound WhatsApp or Instagram message fails."""
+
+
+async def send_whatsapp_text(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    to: str,
+    body: str,
+    phone_number_id: str | None = None,
+) -> dict[str, Any]:
+    """Send a plain text message via the WhatsApp Cloud API."""
+    target_phone_id = phone_number_id or settings.whatsapp_phone_number_id
+    if not settings.whatsapp_access_token or not target_phone_id:
+        raise MessagingError(
+            "WhatsApp credentials missing (WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID)."
+        )
+
+    url = (
+        f"https://graph.facebook.com/{settings.meta_graph_api_version}"
+        f"/{target_phone_id}/messages"
+    )
+    headers = {
+        "Authorization": f"Bearer {settings.whatsapp_access_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "text",
+        "text": {
+            "preview_url": False,
+            "body": body,
+        },
+    }
+
+    try:
+        response = await client.post(url, headers=headers, json=payload)
+        response.raise_for_status()
+        data = response.json()
+        logger.info("Sent WhatsApp message successfully to=%s", to)
+        return data
+    except httpx.HTTPStatusError as exc:
+        logger.error(
+            "WhatsApp API error status=%s to=%s body=%s",
+            exc.response.status_code,
+            to,
+            exc.response.text[:300],
+        )
+        raise MessagingError(
+            f"WhatsApp API returned HTTP {exc.response.status_code}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        logger.error("WhatsApp network error to=%s error=%s", to, type(exc).__name__)
+        raise MessagingError(f"WhatsApp network error: {type(exc).__name__}") from exc
+
+
+async def send_instagram_text(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    recipient_id: str,
+    body: str,
+) -> dict[str, Any]:
+    """Send a plain text DM via the Instagram API with Instagram Login."""
+    if not settings.instagram_access_token:
+        raise MessagingError("Instagram credentials missing (INSTAGRAM_ACCESS_TOKEN).")
+
+    base_url = settings.instagram_graph_base_url.rstrip("/")
+    url = f"{base_url}/{settings.meta_graph_api_version}/me/messages"
+    headers = {
+        "Authorization": f"Bearer {settings.instagram_access_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "recipient": {"id": recipient_id},
+        "message": {"text": body},
+    }
+
+    try:
+        response = await client.post(url, headers=headers, json=payload)
+        response.raise_for_status()
+        data = response.json()
+        logger.info("Sent Instagram message successfully to=%s", recipient_id)
+        return data
+    except httpx.HTTPStatusError as exc:
+        logger.error(
+            "Instagram API error status=%s to=%s body=%s",
+            exc.response.status_code,
+            recipient_id,
+            exc.response.text[:300],
+        )
+        raise MessagingError(
+            f"Instagram API returned HTTP {exc.response.status_code}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        logger.error(
+            "Instagram network error to=%s error=%s", recipient_id, type(exc).__name__
+        )
+        raise MessagingError(f"Instagram network error: {type(exc).__name__}") from exc
