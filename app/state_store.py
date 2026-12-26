@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,7 @@ class ChatSession:
     first_reply_sent: bool = False
     paused: bool = False
     pause_reason: str | None = None
+    pending_booking: dict[str, Any] | None = None
     history: deque[tuple[Role, str]] = field(default_factory=lambda: deque(maxlen=12))
 
 
@@ -63,6 +64,15 @@ class ConversationStateStore:
         session.paused = False
         session.pause_reason = None
         logger.info("Resumed chat platform=%s chat_id=%s", platform, chat_id)
+
+    def get_pending_booking(self, platform: str, chat_id: str) -> dict[str, Any] | None:
+        pending = self._get(platform, chat_id).pending_booking
+        return dict(pending) if pending is not None else None
+
+    def set_pending_booking(
+        self, platform: str, chat_id: str, state: dict[str, Any] | None
+    ) -> None:
+        self._get(platform, chat_id).pending_booking = dict(state) if state is not None else None
 
     def get_history(self, platform: str, chat_id: str) -> list[tuple[Role, str]]:
         return list(self._get(platform, chat_id).history)

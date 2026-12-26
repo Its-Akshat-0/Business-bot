@@ -12,6 +12,8 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from app.booking_service import BookingService
+from app.calendar_client import GoogleCalendarClient
 from app.config import Settings, get_settings
 from app.dispatcher import ChatDispatcher, MessageDeduplicator
 from app.graph import BotEngine
@@ -46,7 +48,16 @@ def create_app(
             if http_client is not None
             else httpx.AsyncClient(timeout=resolved_settings.http_timeout_seconds)
         )
-        engine = bot_engine if bot_engine is not None else BotEngine(settings=resolved_settings)
+        if bot_engine is not None:
+            engine = bot_engine
+        else:
+            booking_service = BookingService(
+                calendar_client=GoogleCalendarClient(resolved_settings)
+            )
+            engine = BotEngine(
+                settings=resolved_settings,
+                booking_service=booking_service,
+            )
         deduplicator = MessageDeduplicator(
             max_entries=resolved_settings.dedup_max_entries,
             ttl_seconds=resolved_settings.dedup_ttl_seconds,

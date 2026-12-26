@@ -1,0 +1,788 @@
+"""Deterministic multi-turn booking/view/reschedule/cancel flow (Milestone 3).
+
+Asks strictly ONE question at a time in English or Hinglish. All date/time/phone/
+holiday/notice/buffer/ownership checks and Calendar writes execute in Python code.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import date, time
+from typing import Any, Literal
+
+from app.booking_rules import (
+    BookingRulesError,
+    parse_date_input,
+    parse_time_input,
+    validate_phone,
+)
+from app.booking_service import (
+    BookingRecord,
+    BookingService,
+    format_slot,
+    format_time_short,
+)
+from app.calendar_client import CalendarAPIError
+from app.guardrails import LanguageCode
+
+logger = logging.getLogger(__name__)
+
+BookingAction = Literal["book", "view", "reschedule", "cancel"]
+
+_BOOKING_ID_RE = re.compile(r"\b(LR-[A-Z0-9]{4,10})\b", re.IGNORECASE)
+_EXIT_FLOW_RE = re.compile(
+    r"^\s*(?:exit|stop|never\s*mind|nevermind|quit|chhodo|rehne\s*do|cancel\s+flow)\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+_YES_RE = re.compile(
+    r"^\s*(?:yes|y|yeah|yep|confirm|confirmed|ok|okay|haan|han|haan\s+ji|bilkul|kar\s*do|kardo)\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+_NO_RE = re.compile(
+    r"^\s*(?:no|n|nope|nah|don'?t|do\s+not|keep|nahi|nhi|nahin|mat\s+karo|rehne\s*do)\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+_VIEW_RE = re.compile(
+    r"\b(?:my\s+bookings?|view\s+(?:my\s+)?bookings?|show\s+(?:my\s+)?bookings?|"
+    r"check\s+(?:my\s+)?bookings?|upcoming\s+bookings?|my\s+appointments?|"
+    r"meri\s+booking|mere\s+bookings?|booking\s+dikhao|appointment\s+dikhao)\b",
+    re.IGNORECASE,
+)
+_RESCHEDULE_RE = re.compile(
+    r"\b(?:reschedule|postpone|move\s+(?:my\s+)?(?:booking|appointment|slot)|"
+    r"change\s+(?:my\s+)?(?:booking|appointment|slot|date|time)|"
+    r"booking\s+(?:change|shift)\s+kar|time\s+change\s+kar)\b",
+    re.IGNORECASE,
+)
+_CANCEL_RE = re.compile(
+    r"\b(?:cancel\s+(?:my\s+)?(?:booking|appointment|slot|call|meeting)|"
+    r"cancel\s+LR-[A-Z0-9]+|booking\s+cancel|appointment\s+cancel)\b",
+    re.IGNORECASE,
+)
+_BOOK_RE = re.compile(
+    r"\b(?:book\s+(?:a|an|my)?\s*(?:call|slot|appointment|meeting|consultation|session|"
+    r"website|portfolio|video|content|research|graphic|ai|automation|outreach|strategy|service)|"
+    r"schedule\s+(?:a|an)?\s*(?:call|appointment|meeting|consultation)|"
+    r"make\s+(?:a|an)?\s*(?:booking|appointment)|"
+    r"i\s+want\s+to\s+book|book\s+karna|booking\s+karna|appointment\s+book|"
+    r"slot\s+book|call\s+book)\b",
+    re.IGNORECASE,
+)
+
+_KNOWN_SERVICES = (
+    "Website Development",
+    "Video Editing",
+    "Portfolio Website",
+    "Content Marketing",
+    "Research",
+    "Graphic Designing",
+    "AI Automation",
+    "Outreach",
+    "Strategy & planning",
+    "Operations & process",
+    "Financial planning & cost advisory",
+    "Market expansion & brand",
+)
+
+_SERVICE_ALIASES = (
+    ("portfolio", "Portfolio Website"),
+    ("website", "Website Development"),
+    ("web dev", "Website Development"),
+    ("video", "Video Editing"),
+    ("content", "Content Marketing"),
+    ("research", "Research"),
+    ("graphic", "Graphic Designing"),
+    ("logo", "Graphic Designing"),
+    ("ai automation", "AI Automation"),
+    ("chatbot", "AI Automation"),
+    ("automation", "AI Automation"),
+    ("outreach", "Outreach"),
+    ("strategy", "Strategy & planning"),
+    ("operations", "Operations & process"),
+    ("financial", "Financial planning & cost advisory"),
+    ("market expansion", "Market expansion & brand"),
+    ("consulting", "Strategy & planning"),
+)
+
+_PHONE_EXTRACT_RE = re.compile(r"(\+?\d[\d\s\-\(\)]{8,17}\d)")
+
+
+@dataclass(frozen=True)
+class FlowResponse:
+    reply: str
+    new_pending_state: dict[str, Any] | None
+    intent: str
+    needs_handover: bool = False
+    is_sales_lead: bool = True
+    error_category: str | None = None
+
+
+def detect_booking_action(text: str) -> BookingAction | None:
+    """Deterministically detect explicit book/view/reschedule/cancel intents.
+
+    Check mutating intents before 'view' so phrases like 'reschedule my booking'
+    or 'cancel my booking' aren't shadowed by 'my booking'.
+    """
+    if _RESCHEDULE_RE.search(text):
+        return "reschedule"
+    if _CANCEL_RE.search(text):
+        return "cancel"
+    if _BOOK_RE.search(text):
+        return "book"
+    if _VIEW_RE.search(text):
+        return "view"
+    return None
+
+
+def _extract_booking_id(text: str) -> str | None:
+    m = _BOOKING_ID_RE.search(text)
+    return m.group(1).upper() if m else None
+
+
+def _extract_service(text: str) -> str | None:
+    lower = text.lower()
+    for canonical in _KNOWN_SERVICES:
+        if canonical.lower() in lower:
+            return canonical
+    for alias, canonical in _SERVICE_ALIASES:
+        if alias in lower:
+            return canonical
+    return None
+
+
+def _extract_phone_candidate(text: str) -> str | None:
+    for m in _PHONE_EXTRACT_RE.finditer(text):
+        normalized = validate_phone(m.group(1))
+        if normalized:
+            return normalized
+    return None
+
+
+def _format_suggestions(slots: tuple[Any, ...] | list[Any], tz: Any) -> str:
+    if not slots:
+        return ""
+    formatted = ", ".join(
+        f"{s.astimezone(tz).strftime('%d %b')} {format_time_short(s, tz)}"
+        for s in slots[:4]
+    )
+    return f" Available slots (IST): {formatted}."
+
+
+def _format_bookings_list(bookings: list[BookingRecord], tz: Any, lang: LanguageCode) -> str:
+    lines = []
+    for b in bookings:
+        lines.append(f"• {b.booking_id}: {b.service} — {format_slot(b.start_dt, tz)}")
+    header = "Aapki upcoming bookings:" if lang == "hinglish" else "Your upcoming bookings:"
+    return header + "\n" + "\n".join(lines)
+
+
+def _msg(lang: LanguageCode, en: str, hi: str) -> str:
+    return hi if lang == "hinglish" else en
+
+
+def _calendar_error_response(
+    lang: LanguageCode, pending: dict[str, Any] | None, category: str
+) -> FlowResponse:
+    return FlowResponse(
+        reply=_msg(
+            lang,
+            "Sorry, I couldn't connect to our booking calendar right now so nothing was changed. "
+            "I've alerted our team to help you shortly.",
+            "Maaf kijiye, abhi booking calendar se connect nahi ho pa raha, isliye koi change save nahi hua. "
+            "Maine hamari team ko alert kar diya hai.",
+        ),
+        new_pending_state=pending,
+        intent="booking_error",
+        needs_handover=True,
+        is_sales_lead=True,
+        error_category=category,
+    )
+
+
+async def handle_booking_turn(
+    booking_service: BookingService,
+    platform: str,
+    chat_id: str,
+    user_text: str,
+    lang: LanguageCode,
+    pending_state: dict[str, Any] | None,
+    explicit_action: BookingAction | None = None,
+) -> FlowResponse | None:
+    """Process one turn if it belongs to a booking/view/reschedule/cancel flow."""
+    if pending_state and _EXIT_FLOW_RE.match(user_text):
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                "No problem, I've exited the booking flow. How else can I help you?",
+                "Koi baat nahi, booking process rok diya hai. Main aur kaise madad kar sakta hoon?",
+            ),
+            new_pending_state=None,
+            intent="booking",
+            is_sales_lead=False,
+        )
+
+    action: BookingAction | None = (
+        pending_state.get("action") if pending_state else explicit_action
+    )
+    if action is None:
+        return None
+
+    try:
+        rules = booking_service.load_rules()
+        today = booking_service._now(rules).date()
+    except BookingRulesError as exc:
+        logger.error("Booking rules error: %s", exc)
+        return _calendar_error_response(lang, None, category="booking_rules_error")
+
+    try:
+        if action == "view":
+            bookings = await booking_service.list_customer_bookings(platform, chat_id)
+            if not bookings:
+                return FlowResponse(
+                    reply=_msg(
+                        lang,
+                        "You don't have any upcoming bookings yet. Would you like to book a consultation?",
+                        "Aapki abhi koi upcoming booking nahi hai. Kya aap consultation book karna chahte hain?",
+                    ),
+                    new_pending_state=None,
+                    intent="booking",
+                    is_sales_lead=False,
+                )
+            return FlowResponse(
+                reply=_format_bookings_list(bookings, rules.timezone, lang),
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+
+        if action == "book":
+            return await _handle_book_step(
+                booking_service, platform, chat_id, user_text, lang, pending_state, rules, today
+            )
+
+        if action == "reschedule":
+            return await _handle_reschedule_step(
+                booking_service, platform, chat_id, user_text, lang, pending_state, rules, today
+            )
+
+        if action == "cancel":
+            return await _handle_cancel_step(
+                booking_service, platform, chat_id, user_text, lang, pending_state, rules
+            )
+    except CalendarAPIError as exc:
+        logger.error("Calendar API error during action=%s: %s", action, exc)
+        return _calendar_error_response(lang, None, category="calendar_error")
+
+    return None
+
+
+async def _handle_book_step(
+    booking_service: BookingService,
+    platform: str,
+    chat_id: str,
+    user_text: str,
+    lang: LanguageCode,
+    pending_state: dict[str, Any] | None,
+    rules: Any,
+    today: date,
+) -> FlowResponse:
+    state: dict[str, Any] = dict(pending_state) if pending_state else {"action": "book"}
+    expecting = state.get("expecting")
+
+    # Fill fields explicitly answered on the current step or inline in the message.
+    if expecting == "service" and not state.get("service"):
+        svc = _extract_service(user_text) or user_text.strip()
+        if len(svc) >= 2:
+            state["service"] = svc
+    elif not state.get("service"):
+        svc = _extract_service(user_text)
+        if svc:
+            state["service"] = svc
+
+    if expecting == "date" or not state.get("date"):
+        parsed_date = parse_date_input(user_text, today)
+        if parsed_date is not None:
+            ok_date, reason, _ = await booking_service.check_date(parsed_date)
+            if not ok_date:
+                slots = await booking_service.suggest_free_slots(parsed_date)
+                state["expecting"] = "date"
+                return FlowResponse(
+                    reply=f"{reason}{_format_suggestions(slots, rules.timezone)} "
+                    + _msg(lang, "Which date works for you?", "Kaunsi date theek rahegi?"),
+                    new_pending_state=state,
+                    intent="booking",
+                )
+            state["date"] = parsed_date.isoformat()
+        elif expecting == "date":
+            state["expecting"] = "date"
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    "Please share a valid date (e.g., 28 Dec 2026 or 2026-12-28).",
+                    "Please ek valid date bataye (jaise 28 Dec 2026 ya 2026-12-28).",
+                ),
+                new_pending_state=state,
+                intent="booking",
+            )
+
+    if expecting == "time" or not state.get("time"):
+        parsed_time = parse_time_input(user_text)
+        if parsed_time is not None:
+            state["time"] = parsed_time.strftime("%H:%M")
+        elif expecting == "time":
+            state["expecting"] = "time"
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    "Please share the time with AM/PM (e.g., 11:30 AM or 3:00 PM IST).",
+                    "Please AM/PM ke saath time bataye (jaise 11:30 AM ya 3:00 PM IST).",
+                ),
+                new_pending_state=state,
+                intent="booking",
+            )
+
+    if expecting == "name" and not state.get("name"):
+        clean_name = " ".join(user_text.strip().split())
+        if len(clean_name) < 2 or any(ch.isdigit() for ch in clean_name):
+            state["expecting"] = "name"
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    "Please share your full name.",
+                    "Please apna poora naam bataye.",
+                ),
+                new_pending_state=state,
+                intent="booking",
+            )
+        state["name"] = clean_name
+
+    if expecting == "phone" or (state.get("name") and not state.get("phone")):
+        phone = _extract_phone_candidate(user_text)
+        if phone:
+            state["phone"] = phone
+        elif expecting == "phone":
+            state["expecting"] = "phone"
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    "Please enter a valid phone number (e.g., +919876543210 or 10-digit mobile).",
+                    "Please ek valid phone number bataye (jaise +919876543210 ya 10-digit mobile).",
+                ),
+                new_pending_state=state,
+                intent="booking",
+            )
+
+    # Ask strictly ONE missing question at a time.
+    if not state.get("service"):
+        state["expecting"] = "service"
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                "Happy to help book a consultation! Which service is it for?",
+                "Zaroor, main consultation book karne mein madad kar sakta hoon! Kis service ke liye book karni hai?",
+            ),
+            new_pending_state=state,
+            intent="booking",
+        )
+
+    if not state.get("date"):
+        state["expecting"] = "date"
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                f"Great, {state['service']}. Which date would you prefer? (e.g., 28 Dec 2026)",
+                f"Badhiya, {state['service']}. Kaunsi date prefer karenge? (jaise 28 Dec 2026)",
+            ),
+            new_pending_state=state,
+            intent="booking",
+        )
+
+    if not state.get("time"):
+        target_d = date.fromisoformat(state["date"])
+        suggestions = await booking_service.suggest_free_slots(target_d, limit=4)
+        state["expecting"] = "time"
+        hint = _format_suggestions(suggestions, rules.timezone)
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                f"What time works for you on {target_d.strftime('%d %b %Y')}?{hint}",
+                f"{target_d.strftime('%d %b %Y')} ko kaunsa time theek rahega?{hint}",
+            ),
+            new_pending_state=state,
+            intent="booking",
+        )
+
+    if not state.get("name"):
+        state["expecting"] = "name"
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                "May I have your full name?",
+                "Kya aap apna poora naam bata sakte hain?",
+            ),
+            new_pending_state=state,
+            intent="booking",
+        )
+
+    if not state.get("phone"):
+        state["expecting"] = "phone"
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                "What's the best phone number for this booking?",
+                "Is booking ke liye aapka phone number kya hai?",
+            ),
+            new_pending_state=state,
+            intent="booking",
+        )
+
+    # All fields collected — validate & insert into Google Calendar under lock.
+    target_d = date.fromisoformat(state["date"])
+    target_t = time.fromisoformat(state["time"])
+    outcome = await booking_service.create_booking(
+        platform=platform,
+        chat_id=chat_id,
+        service=state["service"],
+        target_date=target_d,
+        target_time=target_t,
+        customer_name=state["name"],
+        phone=state["phone"],
+    )
+
+    if not outcome.ok or outcome.booking is None:
+        if outcome.error_code in ("invalid_slot", "slot_busy"):
+            state.pop("time", None)
+            state["expecting"] = "time"
+            hint = _format_suggestions(outcome.suggested_slots, rules.timezone)
+            return FlowResponse(
+                reply=f"{outcome.message}{hint} "
+                + _msg(lang, "Which time would you like instead?", "Iske badle kaunsa time chahiye?"),
+                new_pending_state=state,
+                intent="booking",
+            )
+        if outcome.error_code == "invalid_phone":
+            state.pop("phone", None)
+            state["expecting"] = "phone"
+            return FlowResponse(
+                reply=outcome.message,
+                new_pending_state=state,
+                intent="booking",
+            )
+        return FlowResponse(
+            reply=outcome.message,
+            new_pending_state=state,
+            intent="booking",
+        )
+
+    rec = outcome.booking
+    slot_str = format_slot(rec.start_dt, rules.timezone)
+    return FlowResponse(
+        reply=_msg(
+            lang,
+            f"Confirmed! Your booking is saved.\n"
+            f"• Booking ID: {rec.booking_id}\n"
+            f"• Service: {rec.service}\n"
+            f"• Slot: {slot_str}\n"
+            f"• Name: {rec.customer_name}",
+            f"Confirm ho gaya! Aapki booking save ho gayi hai.\n"
+            f"• Booking ID: {rec.booking_id}\n"
+            f"• Service: {rec.service}\n"
+            f"• Slot: {slot_str}\n"
+            f"• Name: {rec.customer_name}",
+        ),
+        new_pending_state=None,
+        intent="booking",
+        is_sales_lead=True,
+    )
+
+
+async def _handle_reschedule_step(
+    booking_service: BookingService,
+    platform: str,
+    chat_id: str,
+    user_text: str,
+    lang: LanguageCode,
+    pending_state: dict[str, Any] | None,
+    rules: Any,
+    today: date,
+) -> FlowResponse:
+    state: dict[str, Any] = dict(pending_state) if pending_state else {"action": "reschedule"}
+    expecting = state.get("expecting")
+
+    inline_id = _extract_booking_id(user_text)
+    if inline_id:
+        state["booking_id"] = inline_id
+
+    if expecting == "date" or not state.get("date"):
+        parsed_date = parse_date_input(user_text, today)
+        if parsed_date is not None:
+            ok_date, reason, _ = await booking_service.check_date(parsed_date)
+            if not ok_date:
+                slots = await booking_service.suggest_free_slots(parsed_date)
+                state["expecting"] = "date"
+                return FlowResponse(
+                    reply=f"{reason}{_format_suggestions(slots, rules.timezone)} "
+                    + _msg(lang, "Which date works instead?", "Kaunsi date theek rahegi?"),
+                    new_pending_state=state,
+                    intent="booking",
+                )
+            state["date"] = parsed_date.isoformat()
+
+    if expecting == "time" or not state.get("time"):
+        parsed_time = parse_time_input(user_text)
+        if parsed_time is not None:
+            state["time"] = parsed_time.strftime("%H:%M")
+
+    # Resolve booking ID strictly among THIS customer's own bookings.
+    if not state.get("booking_id"):
+        bookings = await booking_service.list_customer_bookings(platform, chat_id)
+        if not bookings:
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    "You don't have any upcoming bookings to reschedule.",
+                    "Reschedule karne ke liye aapki koi upcoming booking nahi hai.",
+                ),
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        if len(bookings) == 1:
+            state["booking_id"] = bookings[0].booking_id
+        else:
+            state["expecting"] = "booking_id"
+            listing = _format_bookings_list(bookings, rules.timezone, lang)
+            return FlowResponse(
+                reply=listing
+                + "\n"
+                + _msg(
+                    lang,
+                    "Which Booking ID would you like to reschedule?",
+                    "Kaunsi Booking ID reschedule karni hai?",
+                ),
+                new_pending_state=state,
+                intent="booking",
+                is_sales_lead=False,
+            )
+
+    if not state.get("date"):
+        state["expecting"] = "date"
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                f"What new date would you like for {state['booking_id']}?",
+                f"{state['booking_id']} ke liye kaunsi nayi date chahiye?",
+            ),
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=False,
+        )
+
+    if not state.get("time"):
+        target_d = date.fromisoformat(state["date"])
+        existing = await booking_service.find_customer_booking_by_id(
+            platform, chat_id, state["booking_id"]
+        )
+        suggestions = await booking_service.suggest_free_slots(
+            target_d,
+            limit=4,
+            exclude_event_id=existing.event_id if existing else None,
+        )
+        state["expecting"] = "time"
+        hint = _format_suggestions(suggestions, rules.timezone)
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                f"What new time works on {target_d.strftime('%d %b %Y')}?{hint}",
+                f"{target_d.strftime('%d %b %Y')} ko kaunsa naya time theek rahega?{hint}",
+            ),
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=False,
+        )
+
+    outcome = await booking_service.reschedule_booking(
+        platform=platform,
+        chat_id=chat_id,
+        booking_id=state["booking_id"],
+        new_date=date.fromisoformat(state["date"]),
+        new_time=time.fromisoformat(state["time"]),
+    )
+    if not outcome.ok or outcome.booking is None:
+        if outcome.error_code == "not_found":
+            return FlowResponse(
+                reply=outcome.message,
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        state.pop("time", None)
+        state["expecting"] = "time"
+        hint = _format_suggestions(outcome.suggested_slots, rules.timezone)
+        return FlowResponse(
+            reply=f"{outcome.message}{hint} "
+            + _msg(lang, "Which time works instead?", "Iske badle kaunsa time chahiye?"),
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=False,
+        )
+
+    rec = outcome.booking
+    return FlowResponse(
+        reply=_msg(
+            lang,
+            f"Rescheduled! Your booking is updated.\n"
+            f"• Booking ID: {rec.booking_id}\n"
+            f"• Service: {rec.service}\n"
+            f"• New Slot: {format_slot(rec.start_dt, rules.timezone)}",
+            f"Reschedule ho gaya! Aapki booking update ho gayi hai.\n"
+            f"• Booking ID: {rec.booking_id}\n"
+            f"• Service: {rec.service}\n"
+            f"• Naya Slot: {format_slot(rec.start_dt, rules.timezone)}",
+        ),
+        new_pending_state=None,
+        intent="booking",
+        is_sales_lead=False,
+    )
+
+
+async def _handle_cancel_step(
+    booking_service: BookingService,
+    platform: str,
+    chat_id: str,
+    user_text: str,
+    lang: LanguageCode,
+    pending_state: dict[str, Any] | None,
+    rules: Any,
+) -> FlowResponse:
+    state: dict[str, Any] = dict(pending_state) if pending_state else {"action": "cancel"}
+    expecting = state.get("expecting")
+
+    inline_id = _extract_booking_id(user_text)
+    if inline_id:
+        state["booking_id"] = inline_id
+
+    if expecting == "confirm" and state.get("booking_id"):
+        if _NO_RE.match(user_text):
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    f"Okay, I've kept your booking {state['booking_id']}.",
+                    f"Theek hai, aapki booking {state['booking_id']} active rahegi.",
+                ),
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        if _YES_RE.match(user_text):
+            outcome = await booking_service.cancel_booking(
+                platform=platform,
+                chat_id=chat_id,
+                booking_id=state["booking_id"],
+            )
+            if not outcome.ok or outcome.booking is None:
+                return FlowResponse(
+                    reply=outcome.message,
+                    new_pending_state=None,
+                    intent="booking",
+                    is_sales_lead=False,
+                )
+            rec = outcome.booking
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    f"Cancelled! Booking {rec.booking_id} ({rec.service} on "
+                    f"{format_slot(rec.start_dt, rules.timezone)}) has been removed.",
+                    f"Cancel ho gaya! Booking {rec.booking_id} ({rec.service} — "
+                    f"{format_slot(rec.start_dt, rules.timezone)}) remove kar di gayi hai.",
+                ),
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                f"Please reply Yes to cancel {state['booking_id']}, or No to keep it.",
+                f"{state['booking_id']} cancel karne ke liye Yes likhein, ya rakhne ke liye No.",
+            ),
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=False,
+        )
+
+    if not state.get("booking_id"):
+        bookings = await booking_service.list_customer_bookings(platform, chat_id)
+        if not bookings:
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    "You don't have any upcoming bookings to cancel.",
+                    "Cancel karne ke liye aapki koi upcoming booking nahi hai.",
+                ),
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        if len(bookings) == 1:
+            target = bookings[0]
+            state["booking_id"] = target.booking_id
+            state["expecting"] = "confirm"
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    f"Please reply Yes to cancel {target.booking_id} ({target.service} on "
+                    f"{format_slot(target.start_dt, rules.timezone)}), or No to keep it.",
+                    f"{target.booking_id} ({target.service} — {format_slot(target.start_dt, rules.timezone)}) "
+                    f"cancel karne ke liye Yes likhein, ya rakhne ke liye No.",
+                ),
+                new_pending_state=state,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        state["expecting"] = "booking_id"
+        listing = _format_bookings_list(bookings, rules.timezone, lang)
+        return FlowResponse(
+            reply=listing
+            + "\n"
+            + _msg(
+                lang,
+                "Which Booking ID would you like to cancel?",
+                "Kaunsi Booking ID cancel karni hai?",
+            ),
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=False,
+        )
+
+    target = await booking_service.find_customer_booking_by_id(
+        platform, chat_id, state["booking_id"]
+    )
+    if target is None:
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                "I couldn't find an upcoming booking with that ID for your chat.",
+                "Mujhe aapki chat ke liye is ID ki koi upcoming booking nahi mili.",
+            ),
+            new_pending_state=None,
+            intent="booking",
+            is_sales_lead=False,
+        )
+
+    state["expecting"] = "confirm"
+    return FlowResponse(
+        reply=_msg(
+            lang,
+            f"Please reply Yes to cancel {target.booking_id} ({target.service} on "
+            f"{format_slot(target.start_dt, rules.timezone)}), or No to keep it.",
+            f"{target.booking_id} ({target.service} — {format_slot(target.start_dt, rules.timezone)}) "
+            f"cancel karne ke liye Yes likhein, ya rakhne ke liye No.",
+        ),
+        new_pending_state=state,
+        intent="booking",
+        is_sales_lead=False,
+    )
