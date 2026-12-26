@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+BookingChangeCallback = Callable[[Any, str], Awaitable[None]]
 
 from app.booking_rules import (
     BookingRules,
@@ -136,10 +138,12 @@ class BookingService:
         calendar_client: CalendarClientProtocol,
         hours_path: Path | None = None,
         clock: Callable[[], datetime] | None = None,
+        on_booking_change: BookingChangeCallback | None = None,
     ) -> None:
         self._calendar = calendar_client
         self._hours_path = hours_path
         self._clock = clock
+        self._on_booking_change = on_booking_change
         self._lock = asyncio.Lock()
 
     def load_rules(self) -> BookingRules:
@@ -372,6 +376,8 @@ class BookingService:
                 chat_id,
                 start_dt.isoformat(),
             )
+            if self._on_booking_change is not None:
+                await self._on_booking_change(record, "confirmed")
             return BookingOutcome(
                 ok=True,
                 message="Booking confirmed.",
@@ -461,6 +467,8 @@ class BookingService:
                 chat_id,
                 new_start.isoformat(),
             )
+            if self._on_booking_change is not None:
+                await self._on_booking_change(updated_record, "rescheduled")
             return BookingOutcome(
                 ok=True,
                 message="Booking rescheduled.",
@@ -488,6 +496,8 @@ class BookingService:
                 platform,
                 chat_id,
             )
+            if self._on_booking_change is not None:
+                await self._on_booking_change(existing, "cancelled")
             return BookingOutcome(
                 ok=True,
                 message="Booking cancelled.",

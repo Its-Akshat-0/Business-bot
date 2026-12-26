@@ -16,26 +16,31 @@ EventHandler = Callable[[IncomingEvent], Awaitable[None]]
 
 
 class MessageDeduplicator:
-    """Bounded TTL cache that rejects duplicate (platform, message_id) events.
+    """Bounded TTL cache with optional DB persistence for duplicate rejection."""
 
-    Note: Milestone 1 uses an in-memory cache so /health and webhook ACK remain
-    zero-DB and ultra-fast. Milestone 4 will persist processed message IDs in
-    SQLAlchemy so deduplication also survives process restarts.
-    """
-
-    def __init__(self, max_entries: int = 10_000, ttl_seconds: int = 86_400) -> None:
+    def __init__(
+        self,
+        max_entries: int = 10_000,
+        ttl_seconds: int = 86_400,
+        db_checker: Callable[[str, str], bool] | None = None,
+    ) -> None:
         self._max_entries = max_entries
         self._ttl_seconds = ttl_seconds
+        self._db_checker = db_checker
         self._seen: OrderedDict[tuple[str, str], float] = OrderedDict()
 
     def is_duplicate_or_record(self, platform: str, message_id: str) -> bool:
-        """Return True if already seen within TTL; otherwise record and return False."""
+        """Return True if already seen within TTL or DB; otherwise record and return False."""
         now = time.monotonic()
         self._evict_expired(now)
 
         key = (platform, message_id)
         if key in self._seen:
             self._seen.move_to_end(key)
+            return True
+
+        if self._db_checker is not None and self._db_checker(platform, message_id):
+            self._seen[key] = now
             return True
 
         self._seen[key] = now

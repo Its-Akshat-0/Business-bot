@@ -15,9 +15,13 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from app.booking_service import BookingService
 from app.calendar_client import GoogleCalendarClient
 from app.config import Settings, get_settings
+from app.db import Database
 from app.dispatcher import ChatDispatcher, MessageDeduplicator
 from app.graph import BotEngine
 from app.handlers import handle_event
+from app.persistence import PersistenceService
+from app.sheets_client import GoogleSheetsClient
+from app.state_store import ConversationStateStore
 from app.webhooks import (
     Platform,
     parse_instagram_events,
@@ -36,6 +40,7 @@ def create_app(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
     bot_engine: BotEngine | None = None,
+    persistence: PersistenceService | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI app (injectable for tests)."""
     resolved_settings = settings or get_settings()
@@ -48,19 +53,55 @@ def create_app(
             if http_client is not None
             else httpx.AsyncClient(timeout=resolved_settings.http_timeout_seconds)
         )
+        db: Database | None = None
+        active_persistence = persistence
+
         if bot_engine is not None:
             engine = bot_engine
         else:
+            if active_persistence is None:
+                try:
+                    db = Database(resolved_settings.database_url)
+                    db.init_schema()
+                except Exception as exc:
+                    # Keep app & /health alive even if DB is temporarily unreachable.
+                    logger.error(
+                        "Database initialization failed error=%s", type(exc).__name__
+                    )
+                    db = None
+
+                sheets = (
+                    GoogleSheetsClient(resolved_settings)
+                    if resolved_settings.google_sheet_id.strip()
+                    else None
+                )
+                if db is not None:
+                    active_persistence = PersistenceService(db=db, sheets_client=sheets)
+
             booking_service = BookingService(
-                calendar_client=GoogleCalendarClient(resolved_settings)
+                calendar_client=GoogleCalendarClient(resolved_settings),
+                on_booking_change=(
+                    active_persistence.record_booking
+                    if active_persistence is not None
+                    else None
+                ),
             )
+            state_store = ConversationStateStore(db=db)
             engine = BotEngine(
                 settings=resolved_settings,
+                state_store=state_store,
                 booking_service=booking_service,
+                persistence=active_persistence,
             )
+
         deduplicator = MessageDeduplicator(
             max_entries=resolved_settings.dedup_max_entries,
             ttl_seconds=resolved_settings.dedup_ttl_seconds,
+            db_checker=(
+                active_persistence.record_processed_message
+                if active_persistence is not None
+                else None
+            ),
         )
 
         async def _dispatch_handler(event):
@@ -70,14 +111,17 @@ def create_app(
         application.state.settings = resolved_settings
         application.state.http_client = client
         application.state.bot_engine = engine
+        application.state.persistence = active_persistence
         application.state.dispatcher = dispatcher
-        logger.info("LumiRaptors chatbot started (Milestone 2 knowledge Q&A)")
+        logger.info("LumiRaptors chatbot started (Milestone 4 DB & Google Sheets)")
         try:
             yield
         finally:
             await dispatcher.wait_idle()
             if owns_client:
                 await client.aclose()
+            if db is not None:
+                db.dispose()
             logger.info("LumiRaptors chatbot stopped")
 
     application = FastAPI(

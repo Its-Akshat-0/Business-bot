@@ -31,6 +31,7 @@ from app.guardrails import (
 )
 from app.knowledge import IST, load_knowledge
 from app.llm import build_chat_model, extract_message_text
+from app.persistence import PersistenceService
 from app.state_store import ConversationStateStore
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,7 @@ class BotEngine:
         state_store: ConversationStateStore | None = None,
         llm: Any | None = None,
         booking_service: BookingService | None = None,
+        persistence: PersistenceService | None = None,
         knowledge_dir: Path | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -171,6 +173,7 @@ class BotEngine:
         self._state_store = state_store or ConversationStateStore()
         self._llm = llm
         self._booking_service = booking_service
+        self._persistence = persistence
         self._knowledge_dir = knowledge_dir
         self._clock = clock or (lambda: datetime.now(IST))
         self._graph = self._compile_graph()
@@ -373,7 +376,7 @@ class BotEngine:
             "expired_offers_count": snapshot.expired_offers_count,
         }
 
-    def _node_postprocess(self, state: BotState) -> dict[str, Any]:
+    async def _node_postprocess(self, state: BotState) -> dict[str, Any]:
         platform = state["platform"]
         chat_id = state["chat_id"]
         lang: LanguageCode = state.get("language", "en")
@@ -384,6 +387,25 @@ class BotEngine:
             reply = apply_first_message_disclosure(reply, lang)
             self._state_store.mark_first_reply_sent(platform, chat_id)
 
+        # Persist sales leads only (strictly excludes intern/job/careers & non-sales).
+        intent = str(state.get("intent") or "unknown")
+        is_lead = bool(state.get("is_sales_lead", False))
+        if (
+            self._persistence is not None
+            and is_lead
+            and state.get("blocked_reason") is None
+            and intent not in ("booking", "booking_error", "careers", "off_topic", "error")
+        ):
+            status = "handover" if state.get("needs_handover") else "new"
+            await self._persistence.record_sales_lead(
+                platform=platform,
+                chat_id=chat_id,
+                intent=intent,
+                is_sales_lead=is_lead,
+                inquiry_summary=state.get("user_text") or "",
+                source_status=status,
+            )
+
         # Alert hooks (Telegram delivery wired in Milestone 5).
         pause_reason = state.get("pause_reason")
         if pause_reason == "abuse":
@@ -391,7 +413,7 @@ class BotEngine:
                 platform=platform,
                 chat_id=chat_id,
                 category="abuse",
-                detail=f"Abusive message detected; chat paused.",
+                detail="Abusive message detected; chat paused.",
             )
             self._state_store.pause_user(platform, chat_id, reason="abuse")
         elif state.get("needs_handover") and state.get("intent") != "error":
