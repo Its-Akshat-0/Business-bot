@@ -142,6 +142,7 @@ async def handle_event(
     send_welcome_after = False
     send_service_menu = False
     send_exit_button = False
+    interactive_menu: dict[str, Any] | None = None
     if event.text and event.text.strip():
         result = await engine.respond(
             platform=event.platform,
@@ -155,12 +156,14 @@ async def handle_event(
         send_service_menu = result.send_service_menu
         send_welcome_after = result.send_welcome_after
         send_exit_button = result.send_exit_button
+        interactive_menu = result.interactive_menu
         send_welcome_menu = (
             result.is_first_reply
             and result.intent != "abuse"
             and not send_service_menu
             and not send_welcome_after
             and not send_exit_button
+            and interactive_menu is None
         )
         logger.info(
             "Prepared reply platform=%s chat_id=%s intent=%s lead=%s handover=%s lang=%s first=%s",
@@ -191,6 +194,17 @@ async def handle_event(
                     button_text="All Services",
                     section_title="LumiRaptors Services",
                     rows=list(WHATSAPP_SERVICE_TITLES_ONLY),
+                    phone_number_id=event.phone_number_id,
+                )
+            elif interactive_menu is not None:
+                resp_data = await send_whatsapp_interactive_list(
+                    client=http_client,
+                    settings=settings,
+                    to=event.sender_id,
+                    body_text=reply_text,
+                    button_text=interactive_menu["button_text"],
+                    section_title=interactive_menu["section_title"],
+                    rows=list(interactive_menu["rows"]),
                     phone_number_id=event.phone_number_id,
                 )
             elif send_exit_button:

@@ -10,7 +10,6 @@ from app.config import Settings
 LanguageCode = Literal["en", "hinglish"]
 
 WELCOME_GREETING_BODY = (
-    "Hi! I'm LumiRaptors' automated assistant.\n\n"
     "Hello! Welcome to LumiRaptors. How can we help you scale your business or project today?\n"
     "To begin, tap below 👇 to explore All Services."
 )
@@ -69,7 +68,6 @@ def build_instagram_welcome_message() -> str:
         f"{idx}. {name}" for idx, name in enumerate(INSTAGRAM_WELCOME_SERVICES, start=1)
     )
     return (
-        "Hi! I'm LumiRaptors' automated assistant.\n\n"
         "Hello! Welcome to LumiRaptors. How can we help you scale your business or project today?\n"
         f"{numbered}\n\n"
         f"{WELCOME_CLOSING_TEXT}"
@@ -183,19 +181,8 @@ def build_api_failure_reply(language: LanguageCode) -> str:
 
 
 def apply_first_message_disclosure(reply: str, language: LanguageCode) -> str:
-    """Ensure the first automated reply states it is automated (no privacy link)."""
-    lower = reply.lower()
-    has_automated = "automated" in lower or "auto-reply" in lower
-
-    if has_automated:
-        return reply
-
-    if language == "hinglish":
-        prefix = "Namaste! Main LumiRaptors ka automated assistant hoon."
-    else:
-        prefix = "Hi! I'm LumiRaptors' automated assistant."
-
-    return f"{prefix}\n\n{reply}"
+    """Return reply unchanged (repeated automated intro line removed)."""
+    return reply
 
 
 def scrub_secrets(text: str, settings: Settings) -> str:

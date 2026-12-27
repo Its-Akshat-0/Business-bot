@@ -18,6 +18,7 @@ from app.booking_flow import (
     WhatsAppConsentCallback,
     detect_booking_action,
     handle_booking_turn,
+    is_booking_offer_prompt,
 )
 from app.booking_service import BookingService
 from app.config import Settings
@@ -65,6 +66,7 @@ class BotState(TypedDict, total=False):
     send_welcome_after: bool
     send_service_menu: bool
     send_exit_button: bool
+    interactive_menu: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -82,6 +84,7 @@ class BotResult:
     send_welcome_after: bool = False
     send_service_menu: bool = False
     send_exit_button: bool = False
+    interactive_menu: dict[str, Any] | None = None
 
 
 _CONSULTATION_REDIRECT_INTENTS = frozenset(
@@ -96,11 +99,11 @@ def _build_consultation_redirect_reply(lang: LanguageCode) -> str:
     if lang == "hinglish":
         return (
             "Project details, requirements aur pricing hum consultation call par discuss karte hain. "
-            "Kya main aapke liye ek consultation slot book kar doon? Bas 'book a consultation' likhein!"
+            "Kya main aapke liye ek consultation slot book kar doon?"
         )
     return (
         "Project details, requirements, and pricing are discussed during a consultation call. "
-        "Would you like me to help you book a slot? Just say 'book a consultation'!"
+        "Would you like to book a consultation?"
     )
 
 
@@ -164,7 +167,7 @@ def _build_system_prompt(
             "- Do NOT estimate, guess, or quote exact prices for custom services.\n"
             "- Do NOT transfer, pause, or alert any team channel for pricing questions (set needs_handover=false, intent='pricing').\n"
             "- Politely explain that pricing depends on requirements and is discussed during the consultation call, "
-            "then offer to book a slot (invite them to say e.g. 'book a consultation').\n"
+            "then ask 'Would you like to book a consultation?'.\n"
             "- Only mention a specific price if it explicitly appears in an ACTIVE offer in the Knowledge Base below."
         )
     )
@@ -187,10 +190,9 @@ def _build_system_prompt(
         "7. Off-topic messages (unrelated to LumiRaptors, e.g. general trivia, coding help, weather, jokes, politics): "
         "politely decline and redirect back to LumiRaptors services, bookings, or support (intent='off_topic', "
         "needs_handover=false).\n"
-        "8. Booking requests (book/view/reschedule/cancel): if a user clearly wants to manage a booking, "
-        "invite them to say e.g. 'book a consultation', 'my bookings', 'reschedule <ID>', or 'cancel <ID>' "
-        "so the live calendar flow handles it. NEVER claim a booking is confirmed, rescheduled, or cancelled "
-        "yourself — only the live booking flow confirms after saving to Google Calendar.\n"
+        "8. Booking requests (book/view/reschedule/cancel): ask 'Would you like to book a consultation?' "
+        "when inviting a user to book. NEVER tell users to type a specific phrase, and NEVER claim a booking "
+        "is confirmed, rescheduled, or cancelled yourself — only the live booking flow confirms after saving to Google Calendar.\n"
         "9. ROUTING POLICY (CRITICAL):\n"
         "   - Do NOT transfer chats, pause conversations, or alert any team channel (always set needs_handover=false).\n"
         "   - Stay active and continue replying normally to follow-up messages.\n"
@@ -396,6 +398,9 @@ class BotEngine:
             interactive_id=interactive_id,
         )
         if flow_resp is None:
+            # Clear stale awaiting_booking_confirmation when user pivots to a new question.
+            if pending is not None and pending.get("action") == "awaiting_booking_confirmation":
+                self._state_store.set_pending_booking(platform, chat_id, None)
             return {}
 
         self._state_store.set_pending_booking(platform, chat_id, flow_resp.new_pending_state)
@@ -415,6 +420,7 @@ class BotEngine:
             "send_welcome_after": flow_resp.send_welcome_after,
             "send_service_menu": flow_resp.send_service_menu,
             "send_exit_button": flow_resp.send_exit_button,
+            "interactive_menu": flow_resp.interactive_menu,
         }
 
     async def _node_answer_with_llm(self, state: BotState) -> dict[str, Any]:
@@ -556,6 +562,18 @@ class BotEngine:
                 source_status=status,
             )
 
+        # Track when the bot asks to book a consultation so replying "yes" starts booking immediately.
+        if (
+            self._booking_service is not None
+            and state.get("blocked_reason") is None
+            and intent != "booking"
+            and self._state_store.get_pending_booking(platform, chat_id) is None
+            and (is_booking_offer_prompt(reply) or intent in _CONSULTATION_REDIRECT_INTENTS)
+        ):
+            self._state_store.set_pending_booking(
+                platform, chat_id, {"action": "awaiting_booking_confirmation"}
+            )
+
         # Never pause chats or alert Telegram for non-error events (abuse gets one calm reply).
         if state.get("blocked_reason") is None:
             self._state_store.append_turn(platform, chat_id, state["user_text"], reply)
@@ -568,6 +586,7 @@ class BotEngine:
             "send_welcome_after": bool(state.get("send_welcome_after", False)),
             "send_service_menu": bool(state.get("send_service_menu", False)),
             "send_exit_button": bool(state.get("send_exit_button", False)),
+            "interactive_menu": state.get("interactive_menu"),
         }
 
     async def respond(
@@ -598,4 +617,5 @@ class BotEngine:
             send_welcome_after=bool(final_state.get("send_welcome_after", False)),
             send_service_menu=bool(final_state.get("send_service_menu", False)),
             send_exit_button=bool(final_state.get("send_exit_button", False)),
+            interactive_menu=final_state.get("interactive_menu"),
         )

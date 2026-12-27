@@ -35,7 +35,9 @@ from app.guardrails import (
 
 logger = logging.getLogger(__name__)
 
-BookingAction = Literal["book", "view", "reschedule", "cancel", "wa_consent"]
+BookingAction = Literal[
+    "book", "view", "reschedule", "cancel", "wa_consent", "awaiting_booking_confirmation"
+]
 WhatsAppConsentCallback = Callable[[str, bool], Awaitable[None]]
 
 _EXIT_FLOW_RE = re.compile(
@@ -72,13 +74,32 @@ _CANCEL_RE = re.compile(
     r"booking\s+cancel|appointment\s+cancel)\b",
     re.IGNORECASE,
 )
+_AFFIRMATIVE_RE = re.compile(
+    r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|please|pls|yes\s+please|go\s+ahead|"
+    r"haan|han|haan\s+ji|bilkul|zaroor|book|book\s+now)\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+_BOOK_PROMPT_RE = re.compile(
+    r"(?:would\s+you\s+like.*(?:book|schedule)|want\s+(?:me\s+)?to\s+book|"
+    r"shall\s+i\s+book|book\s+a\s+(?:consultation|slot|call)|"
+    r"slot\s+book\s+kar\s+doon|consultation\s+book\s+kar)",
+    re.IGNORECASE,
+)
+
+
+def is_booking_offer_prompt(reply_text: str) -> bool:
+    """Return True if an assistant reply asks whether the user wants to book."""
+    return bool(_BOOK_PROMPT_RE.search(reply_text or ""))
+
+
 _BOOK_RE = re.compile(
+    r"(?:^\s*(?:book|book\s+now|consultancy|consultation)\s*[.!]?\s*$|"
     r"\b(?:book\s+(?:a|an|my)?\s*(?:call|slot|appointment|meeting|consultation|session|"
     r"website|portfolio|video|content|research|graphic|ai|automation|outreach|strategy|service)|"
     r"schedule\s+(?:a|an)?\s*(?:call|appointment|meeting|consultation)|"
     r"make\s+(?:a|an)?\s*(?:booking|appointment)|"
     r"i\s+want\s+to\s+book|book\s+karna|booking\s+karna|appointment\s+book|"
-    r"slot\s+book|call\s+book)\b",
+    r"slot\s+book|call\s+book)\b)",
     re.IGNORECASE,
 )
 
@@ -131,6 +152,159 @@ class FlowResponse:
     send_welcome_after: bool = False
     send_service_menu: bool = False
     send_exit_button: bool = False
+    interactive_menu: dict[str, Any] | None = None
+
+
+def _build_date_selection_response(
+    platform: str,
+    lang: LanguageCode,
+    state: dict[str, Any],
+    dates: list[date],
+    intro_text: str,
+    is_sales_lead: bool = True,
+) -> FlowResponse:
+    """Build WhatsApp Interactive List or Instagram numbered list for date selection."""
+    state["expecting"] = "date"
+    state["offered_dates"] = [d.isoformat() for d in dates]
+    if not dates:
+        return FlowResponse(
+            reply=intro_text
+            + " "
+            + _msg(
+                lang,
+                "Sorry, there are no available dates right now. Please try again later.",
+                "Maaf kijiye, abhi koi available date nahi hai. Please thodi der baad try karein.",
+            ),
+            new_pending_state=None,
+            intent="booking",
+            is_sales_lead=is_sales_lead,
+            send_welcome_after=True,
+        )
+
+    if platform == "whatsapp":
+        rows = [
+            {"id": f"date_{d.isoformat()}", "title": d.strftime("%a, %d %b %Y")}
+            for d in dates[:9]
+        ]
+        rows.append({"id": EXIT_BOOKING_ID, "title": "Exit Booking"})
+        return FlowResponse(
+            reply=intro_text,
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=is_sales_lead,
+            interactive_menu={
+                "button_text": "📅 Select Date",
+                "section_title": "Available Dates",
+                "rows": rows,
+            },
+        )
+
+    numbered = "\n".join(
+        f"{idx}. {d.strftime('%a, %d %b %Y')}" for idx, d in enumerate(dates[:9], start=1)
+    )
+    return FlowResponse(
+        reply=f"{intro_text}\n{numbered}",
+        new_pending_state=state,
+        intent="booking",
+        is_sales_lead=is_sales_lead,
+        send_exit_button=True,
+    )
+
+
+def _build_time_selection_response(
+    platform: str,
+    lang: LanguageCode,
+    state: dict[str, Any],
+    target_d: date,
+    available_slots: list[Any],
+    tz: Any,
+    intro_text: str,
+    is_sales_lead: bool = True,
+) -> FlowResponse:
+    """Build WhatsApp Interactive List or Instagram numbered list for free time slots."""
+    state["expecting"] = "time"
+    state["offered_slots"] = [s.astimezone(tz).strftime("%H:%M") for s in available_slots]
+
+    if platform == "whatsapp":
+        rows = [
+            {
+                "id": f"slot_{s.astimezone(tz).strftime('%H:%M')}",
+                "title": format_time_short(s, tz),
+            }
+            for s in available_slots[:9]
+        ]
+        rows.append({"id": EXIT_BOOKING_ID, "title": "Exit Booking"})
+        body = intro_text
+        if len(available_slots) > 9:
+            body += _format_day_times(available_slots, tz)
+        return FlowResponse(
+            reply=body,
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=is_sales_lead,
+            interactive_menu={
+                "button_text": "Select Time",
+                "section_title": "Select Time Slot",
+                "rows": rows,
+            },
+        )
+
+    numbered = "\n".join(
+        f"{idx}. {format_time_short(s, tz)}"
+        for idx, s in enumerate(available_slots, start=1)
+    )
+    return FlowResponse(
+        reply=f"{intro_text}\n{numbered}",
+        new_pending_state=state,
+        intent="booking",
+        is_sales_lead=is_sales_lead,
+        send_exit_button=True,
+    )
+
+
+def _resolve_date_from_input(
+    user_text: str,
+    today: date,
+    interactive_id: str | None,
+    offered_dates: list[str] | None,
+) -> date | None:
+    if interactive_id and interactive_id.startswith("date_"):
+        try:
+            return date.fromisoformat(interactive_id[len("date_") :])
+        except ValueError:
+            return None
+    if offered_dates:
+        num_match = _SERVICE_NUMBER_RE.match(user_text)
+        if num_match:
+            idx = int(num_match.group(1))
+            if 1 <= idx <= len(offered_dates):
+                try:
+                    return date.fromisoformat(offered_dates[idx - 1])
+                except ValueError:
+                    return None
+    return parse_date_input(user_text, today)
+
+
+def _resolve_time_from_input(
+    user_text: str,
+    interactive_id: str | None,
+    offered_slots: list[str] | None,
+) -> time | None:
+    if interactive_id and interactive_id.startswith("slot_"):
+        try:
+            return time.fromisoformat(interactive_id[len("slot_") :])
+        except ValueError:
+            return None
+    if offered_slots:
+        num_match = _SERVICE_NUMBER_RE.match(user_text)
+        if num_match:
+            idx = int(num_match.group(1))
+            if 1 <= idx <= len(offered_slots):
+                try:
+                    return time.fromisoformat(offered_slots[idx - 1])
+                except ValueError:
+                    return None
+    return parse_time_input(user_text)
 
 
 def detect_booking_action(text: str) -> BookingAction | None:
@@ -269,6 +443,26 @@ async def handle_booking_turn(
     if action is None:
         return None
 
+    if action == "awaiting_booking_confirmation":
+        if _AFFIRMATIVE_RE.match(user_text):
+            # Immediately start the live booking flow & show names-only service menu!
+            action = "book"
+            pending_state = None
+        elif _NO_RE.match(user_text):
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    "No problem! Let me know anytime if you'd like to book a consultation or explore our services.",
+                    "Koi baat nahi! Jab bhi consultation book karni ho ya services dekhni hon, zaroor bataye.",
+                ),
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        else:
+            # User asked a different question -> fall back to normal Q&A.
+            return None
+
     if action == "wa_consent" and pending_state:
         booking_id = str(pending_state.get("booking_id") or "")
         phone = str(pending_state.get("phone") or "")
@@ -372,11 +566,20 @@ async def handle_booking_turn(
                 rules,
                 today,
                 on_whatsapp_consent=on_whatsapp_consent,
+                interactive_id=interactive_id,
             )
 
         if action == "reschedule":
             return await _handle_reschedule_step(
-                booking_service, platform, chat_id, user_text, lang, pending_state, rules, today
+                booking_service,
+                platform,
+                chat_id,
+                user_text,
+                lang,
+                pending_state,
+                rules,
+                today,
+                interactive_id=interactive_id,
             )
 
         if action == "cancel":
@@ -400,6 +603,7 @@ async def _handle_book_step(
     rules: Any,
     today: date,
     on_whatsapp_consent: WhatsAppConsentCallback | None = None,
+    interactive_id: str | None = None,
 ) -> FlowResponse:
     state: dict[str, Any] = dict(pending_state) if pending_state else {"action": "book"}
     expecting = state.get("expecting")
@@ -415,48 +619,70 @@ async def _handle_book_step(
             state["service"] = svc
 
     if expecting == "date" or not state.get("date"):
-        parsed_date = parse_date_input(user_text, today)
+        parsed_date = _resolve_date_from_input(
+            user_text,
+            today,
+            interactive_id,
+            state.get("offered_dates") if expecting == "date" else None,
+        )
         if parsed_date is not None:
             ok_date, reason, _ = await booking_service.check_date(parsed_date)
             if not ok_date:
-                slots = await booking_service.suggest_free_slots(parsed_date)
-                state["expecting"] = "date"
-                return FlowResponse(
-                    reply=f"{reason}{_format_suggestions(slots, rules.timezone)} "
-                    + _msg(lang, "Which date works for you?", "Kaunsi date theek rahegi?"),
-                    new_pending_state=state,
-                    intent="booking",
-                    send_exit_button=True,
+                avail_dates = await booking_service.get_available_dates(limit=9)
+                return _build_date_selection_response(
+                    platform,
+                    lang,
+                    state,
+                    avail_dates,
+                    f"{reason} "
+                    + _msg(lang, "Please pick an available date:", "Please ek available date chunein:"),
                 )
             state["date"] = parsed_date.isoformat()
+            state.pop("offered_dates", None)
         elif expecting == "date":
-            state["expecting"] = "date"
-            return FlowResponse(
-                reply=_msg(
+            avail_dates = await booking_service.get_available_dates(limit=9)
+            return _build_date_selection_response(
+                platform,
+                lang,
+                state,
+                avail_dates,
+                _msg(
                     lang,
-                    "Please share a valid date (e.g., 28 Dec 2026 or 2026-12-28).",
-                    "Please ek valid date bataye (jaise 28 Dec 2026 ya 2026-12-28).",
+                    "Please pick a valid available date (or type e.g. 2026-12-29):",
+                    "Please ek valid available date chunein (ya jaise 2026-12-29 likhein):",
                 ),
-                new_pending_state=state,
-                intent="booking",
-                send_exit_button=True,
             )
 
     if expecting == "time" or not state.get("time"):
-        parsed_time = parse_time_input(user_text)
+        parsed_time = _resolve_time_from_input(
+            user_text,
+            interactive_id,
+            state.get("offered_slots") if expecting == "time" else None,
+        )
         if parsed_time is not None:
             state["time"] = parsed_time.strftime("%H:%M")
+            state.pop("offered_slots", None)
         elif expecting == "time":
-            state["expecting"] = "time"
-            return FlowResponse(
-                reply=_msg(
+            target_d = date.fromisoformat(state["date"])
+            avail_slots = await booking_service.get_available_slots_for_date(target_d)
+            if not avail_slots:
+                state.pop("date", None)
+                avail_dates = await booking_service.get_available_dates(limit=9)
+                return _build_date_selection_response(
+                    platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
+                )
+            return _build_time_selection_response(
+                platform,
+                lang,
+                state,
+                target_d,
+                avail_slots,
+                rules.timezone,
+                _msg(
                     lang,
-                    "Please share the time with AM/PM (e.g., 11:30 AM or 3:00 PM IST).",
-                    "Please AM/PM ke saath time bataye (jaise 11:30 AM ya 3:00 PM IST).",
+                    "Please select an available time slot (or type with AM/PM):",
+                    "Please ek available time slot chunein (ya AM/PM ke saath likhein):",
                 ),
-                new_pending_state=state,
-                intent="booking",
-                send_exit_button=True,
             )
 
     if expecting == "name" and not state.get("name"):
@@ -511,16 +737,17 @@ async def _handle_book_step(
         )
 
     if not state.get("date"):
-        state["expecting"] = "date"
-        return FlowResponse(
-            reply=_msg(
+        avail_dates = await booking_service.get_available_dates(limit=9)
+        return _build_date_selection_response(
+            platform,
+            lang,
+            state,
+            avail_dates,
+            _msg(
                 lang,
-                f"Great, {state['service']}. Which date would you prefer? (e.g., 28 Dec 2026)",
-                f"Badhiya, {state['service']}. Kaunsi date prefer karenge? (jaise 28 Dec 2026)",
+                f"Great, {state['service']}. Please choose an available date:",
+                f"Badhiya, {state['service']}. Please ek available date chunein:",
             ),
-            new_pending_state=state,
-            intent="booking",
-            send_exit_button=True,
         )
 
     if not state.get("time"):
@@ -528,24 +755,22 @@ async def _handle_book_step(
         available_slots = await booking_service.get_available_slots_for_date(target_d)
         if not available_slots:
             state.pop("date", None)
-            state["expecting"] = "date"
-            return FlowResponse(
-                reply=_fully_booked_reply(target_d, lang),
-                new_pending_state=state,
-                intent="booking",
-                send_exit_button=True,
+            avail_dates = await booking_service.get_available_dates(limit=9)
+            return _build_date_selection_response(
+                platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
             )
-        state["expecting"] = "time"
-        hint = _format_day_times(available_slots, rules.timezone)
-        return FlowResponse(
-            reply=_msg(
+        return _build_time_selection_response(
+            platform,
+            lang,
+            state,
+            target_d,
+            available_slots,
+            rules.timezone,
+            _msg(
                 lang,
-                f"What time works for you on {target_d.strftime('%d %b %Y')}?{hint}",
-                f"{target_d.strftime('%d %b %Y')} ko kaunsa time theek rahega?{hint}",
+                f"Please select a time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time slot chunein (IST):",
             ),
-            new_pending_state=state,
-            intent="booking",
-            send_exit_button=True,
         )
 
     if not state.get("name"):
@@ -594,22 +819,24 @@ async def _handle_book_step(
             if not remaining:
                 state.pop("time", None)
                 state.pop("date", None)
-                state["expecting"] = "date"
-                return FlowResponse(
-                    reply=_fully_booked_reply(target_d, lang),
-                    new_pending_state=state,
-                    intent="booking",
-                    send_exit_button=True,
+                avail_dates = await booking_service.get_available_dates(limit=9)
+                return _build_date_selection_response(
+                    platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
                 )
             state.pop("time", None)
-            state["expecting"] = "time"
-            hint = _format_day_times(remaining, rules.timezone)
-            return FlowResponse(
-                reply=f"{outcome.message}{hint} "
-                + _msg(lang, "Which time would you like instead?", "Iske badle kaunsa time chahiye?"),
-                new_pending_state=state,
-                intent="booking",
-                send_exit_button=True,
+            return _build_time_selection_response(
+                platform,
+                lang,
+                state,
+                target_d,
+                remaining,
+                rules.timezone,
+                f"{outcome.message} "
+                + _msg(
+                    lang,
+                    "Which time would you like instead?",
+                    "Iske badle kaunsa time chahiye?",
+                ),
             )
         if outcome.error_code == "invalid_phone":
             state.pop("phone", None)
@@ -673,6 +900,7 @@ async def _handle_reschedule_step(
     pending_state: dict[str, Any] | None,
     rules: Any,
     today: date,
+    interactive_id: str | None = None,
 ) -> FlowResponse:
     state: dict[str, Any] = dict(pending_state) if pending_state else {"action": "reschedule"}
     expecting = state.get("expecting")
@@ -694,25 +922,37 @@ async def _handle_reschedule_step(
         )
 
     if expecting == "date" or not state.get("date"):
-        parsed_date = parse_date_input(user_text, today)
+        parsed_date = _resolve_date_from_input(
+            user_text,
+            today,
+            interactive_id,
+            state.get("offered_dates") if expecting == "date" else None,
+        )
         if parsed_date is not None:
             ok_date, reason, _ = await booking_service.check_date(parsed_date)
             if not ok_date:
-                slots = await booking_service.suggest_free_slots(parsed_date)
-                state["expecting"] = "date"
-                return FlowResponse(
-                    reply=f"{reason}{_format_suggestions(slots, rules.timezone)} "
-                    + _msg(lang, "Which date works instead?", "Kaunsi date theek rahegi?"),
-                    new_pending_state=state,
-                    intent="booking",
-                    send_exit_button=True,
+                avail_dates = await booking_service.get_available_dates(limit=9)
+                return _build_date_selection_response(
+                    platform,
+                    lang,
+                    state,
+                    avail_dates,
+                    f"{reason} "
+                    + _msg(lang, "Please pick an available date:", "Please ek available date chunein:"),
+                    is_sales_lead=False,
                 )
             state["date"] = parsed_date.isoformat()
+            state.pop("offered_dates", None)
 
     if expecting == "time" or not state.get("time"):
-        parsed_time = parse_time_input(user_text)
+        parsed_time = _resolve_time_from_input(
+            user_text,
+            interactive_id,
+            state.get("offered_slots") if expecting == "time" else None,
+        )
         if parsed_time is not None:
             state["time"] = parsed_time.strftime("%H:%M")
+            state.pop("offered_slots", None)
 
     # Resolve booking ID strictly among THIS customer's own bookings.
     if not state.get("booking_id"):
@@ -748,17 +988,25 @@ async def _handle_reschedule_step(
             )
 
     if not state.get("date"):
-        state["expecting"] = "date"
-        return FlowResponse(
-            reply=_msg(
+        existing = await booking_service.find_customer_booking_by_id(
+            platform, chat_id, state["booking_id"]
+        )
+        avail_dates = await booking_service.get_available_dates(
+            limit=9,
+            exclude_event_id=existing.event_id if existing else None,
+            exclude_booking_id=existing.booking_id if existing else None,
+        )
+        return _build_date_selection_response(
+            platform,
+            lang,
+            state,
+            avail_dates,
+            _msg(
                 lang,
-                f"What new date would you like for {state['booking_id']}?",
-                f"{state['booking_id']} ke liye kaunsi nayi date chahiye?",
+                f"Please select a new date for {state['booking_id']}:",
+                f"{state['booking_id']} ke liye nayi date chunein:",
             ),
-            new_pending_state=state,
-            intent="booking",
             is_sales_lead=False,
-            send_exit_button=True,
         )
 
     if not state.get("time"):
@@ -773,26 +1021,32 @@ async def _handle_reschedule_step(
         )
         if not available_slots:
             state.pop("date", None)
-            state["expecting"] = "date"
-            return FlowResponse(
-                reply=_fully_booked_reply(target_d, lang),
-                new_pending_state=state,
-                intent="booking",
-                is_sales_lead=False,
-                send_exit_button=True,
+            avail_dates = await booking_service.get_available_dates(
+                limit=9,
+                exclude_event_id=existing.event_id if existing else None,
+                exclude_booking_id=existing.booking_id if existing else None,
             )
-        state["expecting"] = "time"
-        hint = _format_day_times(available_slots, rules.timezone)
-        return FlowResponse(
-            reply=_msg(
+            return _build_date_selection_response(
+                platform,
                 lang,
-                f"What new time works on {target_d.strftime('%d %b %Y')}?{hint}",
-                f"{target_d.strftime('%d %b %Y')} ko kaunsa naya time theek rahega?{hint}",
+                state,
+                avail_dates,
+                _fully_booked_reply(target_d, lang),
+                is_sales_lead=False,
+            )
+        return _build_time_selection_response(
+            platform,
+            lang,
+            state,
+            target_d,
+            available_slots,
+            rules.timezone,
+            _msg(
+                lang,
+                f"Please select a new time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                f"{target_d.strftime('%a, %d %b %Y')} ke liye naya time slot chunein (IST):",
             ),
-            new_pending_state=state,
-            intent="booking",
             is_sales_lead=False,
-            send_exit_button=True,
         )
 
     outcome = await booking_service.reschedule_booking(
@@ -822,24 +1076,30 @@ async def _handle_reschedule_step(
         if not remaining:
             state.pop("time", None)
             state.pop("date", None)
-            state["expecting"] = "date"
-            return FlowResponse(
-                reply=_fully_booked_reply(target_d, lang),
-                new_pending_state=state,
-                intent="booking",
+            avail_dates = await booking_service.get_available_dates(
+                limit=9,
+                exclude_event_id=existing.event_id if existing else None,
+                exclude_booking_id=existing.booking_id if existing else None,
+            )
+            return _build_date_selection_response(
+                platform,
+                lang,
+                state,
+                avail_dates,
+                _fully_booked_reply(target_d, lang),
                 is_sales_lead=False,
-                send_exit_button=True,
             )
         state.pop("time", None)
-        state["expecting"] = "time"
-        hint = _format_day_times(remaining, rules.timezone)
-        return FlowResponse(
-            reply=f"{outcome.message}{hint} "
+        return _build_time_selection_response(
+            platform,
+            lang,
+            state,
+            target_d,
+            remaining,
+            rules.timezone,
+            f"{outcome.message} "
             + _msg(lang, "Which time works instead?", "Iske badle kaunsa time chahiye?"),
-            new_pending_state=state,
-            intent="booking",
             is_sales_lead=False,
-            send_exit_button=True,
         )
 
     rec = outcome.booking

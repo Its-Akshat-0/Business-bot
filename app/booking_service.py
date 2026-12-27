@@ -225,6 +225,30 @@ class BookingService:
                 return rec
         return None
 
+    async def get_available_dates(
+        self,
+        limit: int = 9,
+        max_search_days: int = 30,
+        exclude_event_id: str | None = None,
+        exclude_booking_id: str | None = None,
+    ) -> list[date]:
+        """Return up to `limit` upcoming open dates that have at least 1 free slot."""
+        rules = self.load_rules()
+        today = self._now(rules).date()
+        available: list[date] = []
+        for offset in range(max_search_days):
+            d = today + timedelta(days=offset)
+            slots = await self.get_available_slots_for_date(
+                d,
+                exclude_event_id=exclude_event_id,
+                exclude_booking_id=exclude_booking_id,
+            )
+            if slots:
+                available.append(d)
+                if len(available) >= limit:
+                    break
+        return available
+
     async def get_available_slots_for_date(
         self,
         target_date: date,

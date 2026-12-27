@@ -145,7 +145,7 @@ async def test_first_message_disclosure_sent_once_and_history_kept() -> None:
     r1 = await engine.respond("whatsapp", "u1", "What services do you offer?")
     assert r1.should_reply is True
     assert r1.is_first_reply is True
-    assert "automated" in r1.reply.lower()
+    assert "Hi! I'm LumiRaptors' automated assistant." not in r1.reply
     assert "privacy.php" not in r1.reply.lower()
     assert r1.intent == "services"
     assert r1.is_sales_lead is True
@@ -181,7 +181,7 @@ async def test_code_fenced_json_and_hinglish_disclosure() -> None:
     engine = BotEngine(settings=_make_settings(), llm=_RecordingFakeLLM(fenced))
     res = await engine.respond("whatsapp", "u3", "Kya services hai aapki?")
     assert res.language == "hinglish"
-    assert "automated assistant hoon" in res.reply
+    assert "automated assistant" not in res.reply.lower()
     assert "privacy.php" not in res.reply.lower()
     assert "Hum website" in res.reply
 

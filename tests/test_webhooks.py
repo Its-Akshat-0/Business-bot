@@ -271,6 +271,10 @@ async def test_whatsapp_signature_verification_and_reply(
     assert body["type"] == "interactive"
     assert body["interactive"]["type"] == "list"
     assert body["interactive"]["action"]["button"] == "All Services"
+    assert body["interactive"]["body"]["text"].startswith(
+        "Hello! Welcome to LumiRaptors. How can we help you scale your business or project today?"
+    )
+    assert "automated assistant" not in body["interactive"]["body"]["text"].lower()
     assert "privacy.php" not in body["interactive"]["body"]["text"].lower()
     rows = body["interactive"]["action"]["sections"][0]["rows"]
     assert 1 <= len(rows) <= 10
@@ -382,6 +386,10 @@ async def test_instagram_tries_both_secrets_and_logs_which_matched(
     body = json.loads(req.content)
     assert body["recipient"]["id"] == "ig_user_123"
     ig_text = body["message"]["text"]
+    assert ig_text.startswith(
+        "Hello! Welcome to LumiRaptors. How can we help you scale your business or project today?"
+    )
+    assert "automated assistant" not in ig_text.lower()
     assert "privacy.php" not in ig_text.lower()
     assert "1. Website Development" in ig_text
     assert "11. Financial planning & cost advisory" in ig_text
