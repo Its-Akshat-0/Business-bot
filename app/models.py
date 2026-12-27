@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM models for sessions, deduplication, sales leads, and bookings."""
+"""SQLAlchemy ORM models for sessions, deduplication, sales leads, bookings, and reminders."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ def _utcnow() -> datetime:
 
 
 class ChatSessionRecord(Base):
-    """Persistent per-chat state (disclosure, handover pause, pending booking)."""
+    """Persistent per-chat state (disclosure, pause, pending booking, 24h window)."""
 
     __tablename__ = "chat_sessions"
     __table_args__ = (
@@ -106,4 +106,28 @@ class BookingDbRecord(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class SentReminderRecord(Base):
+    """Idempotency ledger guaranteeing no confirmation/reminder is ever sent twice."""
+
+    __tablename__ = "sent_reminders"
+    __table_args__ = (
+        UniqueConstraint(
+            "booking_id",
+            "reminder_type",
+            "scheduled_for_utc",
+            name="uq_sent_reminders_unique",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    booking_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    reminder_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    scheduled_for_utc: Mapped[str] = mapped_column(String(64), nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    delivery_mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    sent_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
     )

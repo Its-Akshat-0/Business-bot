@@ -278,6 +278,23 @@ class PersistenceService:
                 source_status="booked",
             )
 
+    def set_whatsapp_consent(self, booking_id: str, consent: bool) -> bool:
+        """Persist explicit WhatsApp notification consent for an Instagram booking."""
+        try:
+            with self._db.session() as sess:
+                rec = sess.execute(
+                    select(BookingDbRecord).where(
+                        BookingDbRecord.booking_id == booking_id
+                    )
+                ).scalar_one_or_none()
+                if rec is None:
+                    return False
+                rec.whatsapp_consent = bool(consent)
+            return True
+        except Exception as exc:
+            logger.error("Failed to update whatsapp_consent error=%s", type(exc).__name__)
+            return False
+
     def list_sales_leads(self) -> list[dict[str, Any]]:
         """Read-only helper for tests and admin checks."""
         with self._db.session() as sess:

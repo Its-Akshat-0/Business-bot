@@ -1,16 +1,24 @@
 """Conversation state store backed by memory and optional SQLAlchemy DB.
 
-Encapsulates per-chat pause status, first-reply disclosure tracking, pending
-booking state, short rolling history, and team alert hooks.
+Supports:
+- First-reply disclosure tracking
+- Pause / resume (manual team command + auto-resume after HANDOVER_AUTO_RESUME_HOURS)
+  * 'handover' and 'staff_reply' auto-resume after the configured timeout.
+  * 'abuse' stays paused until a team /resume command.
+- Pending booking flow state
+- Short rolling conversation history
+- Telegram alert callback hook (with log fallback)
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select
@@ -22,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 ChatKey = tuple[str, str]
 Role = Literal["user", "assistant"]
+AlertCallback = Callable[[str, str, str, str, bool], Awaitable[None]]
+
+_AUTO_RESUME_REASONS = frozenset({"handover", "staff_reply"})
 
 
 @dataclass
@@ -29,21 +40,33 @@ class ChatSession:
     first_reply_sent: bool = False
     paused: bool = False
     pause_reason: str | None = None
+    paused_at: datetime | None = None
+    unanswered_count: int = 0
     pending_booking: dict[str, Any] | None = None
     history: deque[tuple[Role, str]] = field(default_factory=lambda: deque(maxlen=12))
 
 
 class ConversationStateStore:
-    """Tracks per-chat session flags and bounded history (with optional DB persistence)."""
+    """Tracks per-chat session flags, handover pause/auto-resume, and bounded history."""
 
     def __init__(
         self,
         max_history_messages: int = 12,
         db: Database | None = None,
+        auto_resume_hours: float = 12.0,
+        clock: Callable[[], datetime] | None = None,
+        alert_callback: AlertCallback | None = None,
     ) -> None:
         self._max_history = max_history_messages
         self._db = db
+        self._auto_resume_hours = auto_resume_hours
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._alert_callback = alert_callback
         self._sessions: dict[ChatKey, ChatSession] = {}
+
+    def _now_utc(self) -> datetime:
+        dt = self._clock()
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
     def _load_from_db(self, platform: str, chat_id: str) -> ChatSession | None:
         if self._db is None:
@@ -65,10 +88,14 @@ class ConversationStateStore:
                     if rec.pending_booking_json
                     else None
                 )
+                paused_at = rec.paused_at
+                if paused_at is not None and paused_at.tzinfo is None:
+                    paused_at = paused_at.replace(tzinfo=timezone.utc)
                 return ChatSession(
                     first_reply_sent=rec.first_reply_sent,
                     paused=rec.paused,
                     pause_reason=rec.pause_reason,
+                    paused_at=paused_at,
                     pending_booking=pending,
                     history=deque(maxlen=self._max_history),
                 )
@@ -101,21 +128,18 @@ class ConversationStateStore:
                         first_reply_sent=session.first_reply_sent,
                         paused=session.paused,
                         pause_reason=session.pause_reason,
-                        paused_at=datetime.now(timezone.utc) if session.paused else None,
+                        paused_at=session.paused_at if session.paused else None,
                         pending_booking_json=pending_json,
-                        last_customer_msg_at=datetime.now(timezone.utc),
+                        last_customer_msg_at=self._now_utc(),
                     )
                     sess.add(rec)
                 else:
                     rec.first_reply_sent = session.first_reply_sent
-                    if session.paused and not rec.paused:
-                        rec.paused_at = datetime.now(timezone.utc)
-                    elif not session.paused:
-                        rec.paused_at = None
                     rec.paused = session.paused
                     rec.pause_reason = session.pause_reason
+                    rec.paused_at = session.paused_at if session.paused else None
                     rec.pending_booking_json = pending_json
-                    rec.last_customer_msg_at = datetime.now(timezone.utc)
+                    rec.last_customer_msg_at = self._now_utc()
         except Exception as exc:
             logger.error("Failed to persist chat session to DB error=%s", type(exc).__name__)
 
@@ -129,6 +153,32 @@ class ConversationStateStore:
             self._sessions[key] = session
         return session
 
+    def _maybe_auto_resume(self, platform: str, chat_id: str, session: ChatSession) -> None:
+        if not session.paused:
+            return
+        if session.pause_reason not in _AUTO_RESUME_REASONS:
+            return
+        if session.paused_at is None or self._auto_resume_hours <= 0:
+            return
+        resume_at = session.paused_at + timedelta(hours=self._auto_resume_hours)
+        if self._now_utc() >= resume_at:
+            logger.info(
+                "Auto-resuming chat after %.2fh platform=%s chat_id=%s prev_reason=%s",
+                self._auto_resume_hours,
+                platform,
+                chat_id,
+                session.pause_reason,
+            )
+            session.paused = False
+            session.pause_reason = None
+            session.paused_at = None
+            self._persist_to_db(platform, chat_id, session)
+
+    def touch_customer_message(self, platform: str, chat_id: str) -> None:
+        """Record latest inbound customer message timestamp for the 24h window."""
+        session = self._get(platform, chat_id)
+        self._persist_to_db(platform, chat_id, session)
+
     def has_sent_first_reply(self, platform: str, chat_id: str) -> bool:
         return self._get(platform, chat_id).first_reply_sent
 
@@ -138,23 +188,79 @@ class ConversationStateStore:
         self._persist_to_db(platform, chat_id, session)
 
     def is_paused(self, platform: str, chat_id: str) -> bool:
-        return self._get(platform, chat_id).paused
+        session = self._get(platform, chat_id)
+        self._maybe_auto_resume(platform, chat_id, session)
+        return session.paused
 
     def pause_user(self, platform: str, chat_id: str, reason: str) -> None:
         session = self._get(platform, chat_id)
         session.paused = True
         session.pause_reason = reason
+        session.paused_at = self._now_utc()
         self._persist_to_db(platform, chat_id, session)
         logger.warning(
             "Paused chat platform=%s chat_id=%s reason=%s", platform, chat_id, reason
         )
 
-    def resume_user(self, platform: str, chat_id: str) -> None:
+    def resume_user(self, platform: str, chat_id: str) -> bool:
+        """Resume a paused chat immediately. Returns True if it was previously paused."""
         session = self._get(platform, chat_id)
+        was_paused = session.paused
         session.paused = False
         session.pause_reason = None
+        session.paused_at = None
         self._persist_to_db(platform, chat_id, session)
-        logger.info("Resumed chat platform=%s chat_id=%s", platform, chat_id)
+        logger.info(
+            "Resumed chat platform=%s chat_id=%s was_paused=%s",
+            platform,
+            chat_id,
+            was_paused,
+        )
+        return was_paused
+
+    def list_paused(self) -> list[dict[str, Any]]:
+        """List currently paused chats (auto-resuming expired ones first)."""
+        if self._db is not None:
+            from app.models import ChatSessionRecord
+
+            try:
+                with self._db.session() as sess:
+                    rows = sess.execute(
+                        select(ChatSessionRecord).where(ChatSessionRecord.paused.is_(True))
+                    ).scalars().all()
+                    for row in rows:
+                        # Populate cache so auto-resume check applies uniformly.
+                        self._get(row.platform, row.chat_id)
+            except Exception as exc:
+                logger.error("Failed to list paused chats error=%s", type(exc).__name__)
+
+        paused_items: list[dict[str, Any]] = []
+        for (platform, chat_id), session in list(self._sessions.items()):
+            self._maybe_auto_resume(platform, chat_id, session)
+            if session.paused:
+                paused_items.append(
+                    {
+                        "platform": platform,
+                        "chat_id": chat_id,
+                        "reason": session.pause_reason or "unknown",
+                        "paused_at": (
+                            session.paused_at.isoformat() if session.paused_at else ""
+                        ),
+                    }
+                )
+        return paused_items
+
+    def get_unanswered_count(self, platform: str, chat_id: str) -> int:
+        return self._get(platform, chat_id).unanswered_count
+
+    def increment_unanswered_count(self, platform: str, chat_id: str) -> int:
+        session = self._get(platform, chat_id)
+        session.unanswered_count += 1
+        return session.unanswered_count
+
+    def reset_unanswered_count(self, platform: str, chat_id: str) -> None:
+        session = self._get(platform, chat_id)
+        session.unanswered_count = 0
 
     def get_pending_booking(self, platform: str, chat_id: str) -> dict[str, Any] | None:
         pending = self._get(platform, chat_id).pending_booking
@@ -183,8 +289,9 @@ class ConversationStateStore:
         chat_id: str,
         category: str,
         detail: str,
+        include_resume_hint: bool = False,
     ) -> None:
-        """Alert hook logged now; wired to Telegram in Milestone 5."""
+        """Log alert and dispatch asynchronously to Telegram callback if configured."""
         logger.warning(
             "ALERT_HOOK category=%s platform=%s chat_id=%s detail=%s",
             category,
@@ -192,3 +299,35 @@ class ConversationStateStore:
             chat_id,
             detail[:200],
         )
+        if self._alert_callback is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(
+                self._alert_callback(
+                    category, platform, chat_id, detail, include_resume_hint
+                )
+            )
+        except RuntimeError:
+            pass
+
+    async def emit_alert_async(
+        self,
+        platform: str,
+        chat_id: str,
+        category: str,
+        detail: str,
+        include_resume_hint: bool = False,
+    ) -> None:
+        """Log alert and await Telegram callback directly."""
+        logger.warning(
+            "ALERT_HOOK category=%s platform=%s chat_id=%s detail=%s",
+            category,
+            platform,
+            chat_id,
+            detail[:200],
+        )
+        if self._alert_callback is not None:
+            await self._alert_callback(
+                category, platform, chat_id, detail, include_resume_hint
+            )

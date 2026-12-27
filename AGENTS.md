@@ -40,6 +40,8 @@ Currently listed in `.env.example`:
 - `META_GRAPH_API_VERSION` (default `v27.0`)
 - `INSTAGRAM_GRAPH_BASE_URL` (default `https://graph.instagram.com`)
 - `HANDOVER_AUTO_RESUME_HOURS` (default `12`)
+- `SUPPORT_PHONE` (default `+91 9196047377`)
+- `SUPPORT_EMAIL` (default `support@lumiraptors.com`)
 - `PORT` (default `8000`)
 
 > `.gitignore` excludes `.env`, `service_account.json`, `*.json`, `__pycache__/`, `*.pyc`, `venv/`, `.venv/`, and `*.db`.
@@ -54,12 +56,16 @@ Current files:
 
 ## Business & Functional Rules
 1. **Language & tone:** English and Hinglish (mirror the customer's language). Short, friendly replies. Ask **one question at a time**.
-2. **Strict grounding:** Answer only from `knowledge/*.md`. Never invent prices, offers, timelines, or hours. If unknown (including missing pricing), hand over to the team.
+2. **Strict grounding & Pricing Policy:** Answer only from `knowledge/*.md`. Never invent, estimate, guess, or quote exact prices for custom services, offers, timelines, or hours.
+   - Do **NOT** trigger human handover or pause the chat just because a user asks about pricing. Instead, politely explain that pricing is discussed during the consultation/booking call based on their requirements, and immediately offer to help them book a slot. (Only quote a price if it explicitly appears in an active item in `knowledge/offers.md`.)
 3. **Offer expiration:** Offers expire at their `Valid until` (case-insensitive) date and time in IST (`Asia/Kolkata`). Filter dynamically in code — never mention expired offers.
 4. **Bookings (Google Calendar):** Book, view, reschedule, and cancel appointments — **only for the customer's own bookings** — using Google Calendar.
 5. **Hours & booking rules source:** Hours, slot length, buffer, minimum notice, and holidays come **only** from `knowledge/hours.md`. If any required detail is missing, ask the user rather than assuming.
 6. **Leads & Sheets:** Save sales leads and bookings in the database and Google Sheets. Intern and job queries are **not** sales leads (do not record them as sales leads).
-7. **Human handover:** Alert the team on Telegram. Pause the bot on handover or when staff reply directly (while ignoring the bot's own echoes). Auto-resume after `HANDOVER_AUTO_RESUME_HOURS` (default `12` hours) or sooner via a team command.
+7. **Routing Policy (Consultation vs. Support):** Do **NOT** transfer chats, pause conversations, or alert any team channel; stay active and continue replying normally to follow-up messages.
+   - **Work, Pricing & Contact Inquiries → Book a Consultation:** For any project work, service inquiry, custom pricing, collaboration, partnership, or general "contact us / talk to the team" request: do **NOT** quote prices and do **NOT** share customer support phone/email. Politely explain that project details, requirements, and pricing are discussed during a consultation call, and guide them to book a slot.
+   - **Disputes, Urgent Matters & Issues → Customer Support Details:** **ONLY** share support details for a dispute, urgent problem, bug/technical issue, complaint, or refund/billing issue, using **both** Phone (`{SUPPORT_PHONE}`, default `+91 9196047377`) and Email (`{SUPPORT_EMAIL}`, default `support@lumiraptors.com`).
+   *(Separate safety/ops rules remain: pause on staff direct reply while ignoring bot echoes, auto-resume after `HANDOVER_AUTO_RESUME_HOURS` (default `12`h) or team `/resume`; send one calm reply + pause + Telegram alert on abuse; alert Telegram on API errors.)*
 8. **Confirmations & reminders:** Send booking confirmations and reminders. Use approved WhatsApp templates outside the 24-hour customer service window. For Instagram customers, send WhatsApp messages only with explicit consent and a validated WhatsApp phone number.
 9. **First message disclosure:** The first automated reply to a user must state that it is an automated assistant and include `https://lumiraptors.com/privacy.php`.
 10. **Off-topic & abuse:**

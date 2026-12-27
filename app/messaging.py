@@ -74,6 +74,84 @@ async def send_whatsapp_text(
         raise MessagingError(f"WhatsApp network error: {type(exc).__name__}") from exc
 
 
+async def send_whatsapp_template(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    to: str,
+    template_name: str,
+    body_parameters: list[str],
+    language_code: str | None = None,
+    phone_number_id: str | None = None,
+) -> dict[str, Any]:
+    """Send an approved WhatsApp Utility template with positional body parameters."""
+    token = settings.whatsapp_access_token.strip()
+    target_phone_id = (phone_number_id or settings.whatsapp_phone_number_id).strip()
+    if not token or not target_phone_id:
+        raise MessagingError(
+            "WhatsApp credentials missing (WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID)."
+        )
+
+    url = (
+        f"https://graph.facebook.com/{settings.meta_graph_api_version}"
+        f"/{target_phone_id}/messages"
+    )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    components: list[dict[str, Any]] = []
+    if body_parameters:
+        components.append(
+            {
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": str(val)} for val in body_parameters
+                ],
+            }
+        )
+    payload: dict[str, Any] = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "template",
+        "template": {
+            "name": template_name.strip(),
+            "language": {"code": (language_code or settings.whatsapp_template_lang).strip()},
+            "components": components,
+        },
+    }
+
+    try:
+        response = await client.post(url, headers=headers, json=payload)
+        response.raise_for_status()
+        data = response.json()
+        logger.info(
+            "Sent WhatsApp template=%s successfully to=%s", template_name, to
+        )
+        return data
+    except httpx.HTTPStatusError as exc:
+        logger.error(
+            "WhatsApp template API error status=%s template=%s to=%s body=%s",
+            exc.response.status_code,
+            template_name,
+            to,
+            exc.response.text[:300],
+        )
+        raise MessagingError(
+            f"WhatsApp template API returned HTTP {exc.response.status_code}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        logger.error(
+            "WhatsApp template network error template=%s to=%s error=%s",
+            template_name,
+            to,
+            type(exc).__name__,
+        )
+        raise MessagingError(
+            f"WhatsApp template network error: {type(exc).__name__}"
+        ) from exc
+
+
 async def send_instagram_text(
     client: httpx.AsyncClient,
     settings: Settings,

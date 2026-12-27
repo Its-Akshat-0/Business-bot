@@ -18,6 +18,22 @@ services:
         value: gemini-3.5-flash-lite
       - key: HANDOVER_AUTO_RESUME_HOURS
         value: "12"
+      - key: SUPPORT_PHONE
+        value: "+91 9196047377"
+      - key: SUPPORT_EMAIL
+        value: "support@lumiraptors.com"
+      - key: WHATSAPP_TEMPLATE_LANG
+        value: en
+      - key: WA_TPL_BOOKING_CONFIRMED
+        value: lumiraptors_booking_confirmed
+      - key: WA_TPL_BOOKING_REMINDER
+        value: lumiraptors_booking_reminder
+      - key: WA_TPL_BOOKING_RESCHEDULED
+        value: lumiraptors_booking_rescheduled
+      - key: WA_TPL_BOOKING_CANCELLED
+        value: lumiraptors_booking_cancelled
+      - key: REMINDER_HOURS_BEFORE
+        value: "24,1"
       - key: META_VERIFY_TOKEN
         sync: false
       - key: META_APP_SECRET
@@ -37,6 +53,8 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
         sync: false
       - key: GOOGLE_SERVICE_ACCOUNT_JSON_B64
         sync: false

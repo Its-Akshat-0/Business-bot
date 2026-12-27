@@ -108,18 +108,52 @@ def parse_whatsapp_events(payload: dict[str, Any]) -> list[IncomingEvent]:
     events: list[IncomingEvent] = []
     for entry in payload.get("entry") or []:
         for change in entry.get("changes") or []:
-            if change.get("field") != "messages":
-                continue
+            field = change.get("field")
             value = change.get("value") or {}
             metadata = value.get("metadata") or {}
             phone_number_id = str(metadata.get("phone_number_id") or "")
 
             contact_names: dict[str, str] = {}
+            first_contact_wa_id = ""
             for contact in value.get("contacts") or []:
                 wa_id = str(contact.get("wa_id") or "")
+                if wa_id and not first_contact_wa_id:
+                    first_contact_wa_id = wa_id
                 profile_name = (contact.get("profile") or {}).get("name")
                 if wa_id and profile_name:
                     contact_names[wa_id] = str(profile_name)
+
+            if field == "smb_message_echoes":
+                for msg in value.get("message_echoes") or []:
+                    message_id = str(msg.get("id") or "").strip()
+                    sender_id = str(msg.get("from") or "").strip()
+                    customer_chat_id = str(msg.get("to") or first_contact_wa_id).strip()
+                    if not message_id or not customer_chat_id:
+                        continue
+                    msg_type = str(msg.get("type") or "unknown")
+                    text_body = (
+                        (msg.get("text") or {}).get("body") if msg_type == "text" else None
+                    )
+                    events.append(
+                        IncomingEvent(
+                            platform="whatsapp",
+                            message_id=message_id,
+                            chat_id=customer_chat_id,
+                            sender_id=sender_id,
+                            recipient_id=customer_chat_id,
+                            timestamp=str(msg.get("timestamp") or ""),
+                            message_type=msg_type,
+                            text=text_body,
+                            sender_name=contact_names.get(customer_chat_id),
+                            phone_number_id=phone_number_id or None,
+                            is_echo=True,
+                            is_self=False,
+                        )
+                    )
+                continue
+
+            if field != "messages":
+                continue
 
             for msg in value.get("messages") or []:
                 message_id = str(msg.get("id") or "").strip()

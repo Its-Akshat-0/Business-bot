@@ -1,18 +1,39 @@
-"""Webhook event handler routing messages through the LangGraph BotEngine."""
+"""Webhook event handler routing messages through LangGraph BotEngine.
+
+Handles:
+- Staff-reply echo detection (pauses chat & alerts team on Telegram)
+- Ignoring the bot's own outbound echoes via OutboundEchoTracker
+- Recording outbound message IDs after WhatsApp/Instagram sends succeed
+- Alerting Telegram on outbound MessagingError failures
+"""
 
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import httpx
 
 from app.config import Settings
+from app.echo_tracker import OutboundEchoTracker
 from app.graph import BotEngine
 from app.guardrails import apply_first_message_disclosure
 from app.messaging import MessagingError, send_instagram_text, send_whatsapp_text
 from app.webhooks import IncomingEvent
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_outbound_message_id(platform: str, response_data: dict[str, Any]) -> str | None:
+    if platform == "whatsapp":
+        msgs = response_data.get("messages") or []
+        if msgs and isinstance(msgs[0], dict):
+            mid = msgs[0].get("id")
+            return str(mid) if mid else None
+    elif platform == "instagram":
+        mid = response_data.get("message_id")
+        return str(mid) if mid else None
+    return None
 
 
 def _build_non_text_reply(event: IncomingEvent, bot_engine: BotEngine) -> str | None:
@@ -34,18 +55,39 @@ async def handle_event(
     settings: Settings,
     http_client: httpx.AsyncClient,
     bot_engine: BotEngine | None = None,
+    echo_tracker: OutboundEchoTracker | None = None,
 ) -> None:
-    """Handle one normalized incoming webhook event."""
-    if event.is_echo or event.is_self:
+    """Handle one normalized incoming or echo webhook event."""
+    engine = bot_engine or BotEngine(settings=settings)
+    tracker = echo_tracker
+
+    if event.is_self:
         logger.info(
-            "Ignoring echo/self event platform=%s message_id=%s app_id=%s",
+            "Ignoring self event platform=%s message_id=%s",
             event.platform,
             event.message_id,
-            event.app_id,
         )
         return
 
-    engine = bot_engine or BotEngine(settings=settings)
+    if event.is_echo:
+        if tracker is not None and tracker.is_bot_echo(event.platform, event.message_id):
+            logger.info(
+                "Ignoring bot's own echo platform=%s message_id=%s",
+                event.platform,
+                event.message_id,
+            )
+            return
+
+        # Real staff reply from WhatsApp Business App or Instagram Inbox -> pause chat.
+        engine.state_store.pause_user(event.platform, event.chat_id, reason="staff_reply")
+        await engine.state_store.emit_alert_async(
+            platform=event.platform,
+            chat_id=event.chat_id,
+            category="staff_reply",
+            detail="Staff replied directly; bot paused for this chat.",
+            include_resume_hint=True,
+        )
+        return
 
     if event.text and event.text.strip():
         result = await engine.respond(
@@ -72,8 +114,9 @@ async def handle_event(
         reply_text = non_text_reply
 
     try:
+        resp_data: dict[str, Any] = {}
         if event.platform == "whatsapp":
-            await send_whatsapp_text(
+            resp_data = await send_whatsapp_text(
                 client=http_client,
                 settings=settings,
                 to=event.sender_id,
@@ -81,18 +124,26 @@ async def handle_event(
                 phone_number_id=event.phone_number_id,
             )
         elif event.platform == "instagram":
-            await send_instagram_text(
+            resp_data = await send_instagram_text(
                 client=http_client,
                 settings=settings,
                 recipient_id=event.sender_id,
                 body=reply_text,
             )
+        if tracker is not None:
+            out_id = _extract_outbound_message_id(event.platform, resp_data)
+            tracker.record(event.platform, out_id)
     except MessagingError as exc:
-        # Milestone 5 will trigger a Telegram alert here.
         logger.error(
             "Failed to send reply platform=%s chat_id=%s message_id=%s error=%s",
             event.platform,
             event.chat_id,
             event.message_id,
             exc,
+        )
+        await engine.state_store.emit_alert_async(
+            platform=event.platform,
+            chat_id=event.chat_id,
+            category="messaging_error",
+            detail=str(exc),
         )

@@ -38,12 +38,17 @@ class Settings(BaseSettings):
     llm_provider: str = Field(default="google_genai")
     llm_model: str = Field(default="gemini-3.5-flash-lite")
 
-    # Handover settings (used starting Milestone 5)
+    # Support contact details (defaults match knowledge/faq.md)
+    support_phone: str = Field(default="+91 9196047377")
+    support_email: str = Field(default="support@lumiraptors.com")
+
+    # Handover settings (used for staff-reply / manual pause auto-resume)
     handover_auto_resume_hours: float = Field(default=12.0)
 
-    # Telegram alerts (used starting Milestone 5)
+    # Telegram alerts & team commands (Milestone 5)
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
+    telegram_webhook_secret: str = Field(default="")
 
     # Google integrations (used starting Milestones 3–4)
     google_application_credentials: str = Field(default="")
@@ -53,6 +58,14 @@ class Settings(BaseSettings):
 
     # Database (used starting Milestone 4)
     database_url: str = Field(default="sqlite:///bot.db")
+
+    # WhatsApp Utility templates & reminders (Milestone 6)
+    whatsapp_template_lang: str = Field(default="en")
+    wa_tpl_booking_confirmed: str = Field(default="lumiraptors_booking_confirmed")
+    wa_tpl_booking_reminder: str = Field(default="lumiraptors_booking_reminder")
+    wa_tpl_booking_rescheduled: str = Field(default="lumiraptors_booking_rescheduled")
+    wa_tpl_booking_cancelled: str = Field(default="lumiraptors_booking_cancelled")
+    reminder_hours_before: str = Field(default="24,1")
 
     # Server
     port: int = Field(default=8000)

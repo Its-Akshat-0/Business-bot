@@ -149,9 +149,9 @@ async def test_first_message_disclosure_sent_once_and_history_kept() -> None:
     assert r1.intent == "services"
     assert r1.is_sales_lead is True
 
-    # System prompt contains strict no-pricing.md rule and active offer before expiry
+    # System prompt contains strict pricing policy and active offer before expiry
     system_prompt = fake_llm.calls[0][0].content
-    assert "NO pricing.md file" in system_prompt
+    assert "PRICING POLICY (CRITICAL)" in system_prompt
     assert "Job Ready Portfolio" in system_prompt
 
     r2 = await engine.respond("whatsapp", "u1", "Tell me more")

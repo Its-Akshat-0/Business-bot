@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, time
 from typing import Any, Literal
@@ -29,7 +30,8 @@ from app.guardrails import LanguageCode
 
 logger = logging.getLogger(__name__)
 
-BookingAction = Literal["book", "view", "reschedule", "cancel"]
+BookingAction = Literal["book", "view", "reschedule", "cancel", "wa_consent"]
+WhatsAppConsentCallback = Callable[[str, bool], Awaitable[None]]
 
 _BOOKING_ID_RE = re.compile(r"\b(LR-[A-Z0-9]{4,10})\b", re.IGNORECASE)
 _EXIT_FLOW_RE = re.compile(
@@ -210,6 +212,7 @@ async def handle_booking_turn(
     lang: LanguageCode,
     pending_state: dict[str, Any] | None,
     explicit_action: BookingAction | None = None,
+    on_whatsapp_consent: WhatsAppConsentCallback | None = None,
 ) -> FlowResponse | None:
     """Process one turn if it belongs to a booking/view/reschedule/cancel flow."""
     if pending_state and _EXIT_FLOW_RE.match(user_text):
@@ -229,6 +232,46 @@ async def handle_booking_turn(
     )
     if action is None:
         return None
+
+    if action == "wa_consent" and pending_state:
+        booking_id = str(pending_state.get("booking_id") or "")
+        phone = str(pending_state.get("phone") or "")
+        if _YES_RE.match(user_text):
+            if on_whatsapp_consent is not None and booking_id:
+                await on_whatsapp_consent(booking_id, True)
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    f"Great! We'll send booking updates and reminders on WhatsApp at {phone}.",
+                    f"Badhiya! Hum booking updates aur reminders WhatsApp ({phone}) par bhej denge.",
+                ),
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        if _NO_RE.match(user_text):
+            if on_whatsapp_consent is not None and booking_id:
+                await on_whatsapp_consent(booking_id, False)
+            return FlowResponse(
+                reply=_msg(
+                    lang,
+                    "No problem! We won't send you WhatsApp messages for this booking.",
+                    "Koi baat nahi! Hum is booking ke liye WhatsApp message nahi bhejenge.",
+                ),
+                new_pending_state=None,
+                intent="booking",
+                is_sales_lead=False,
+            )
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                f"Would you like booking reminders on WhatsApp at {phone}? Please reply Yes or No.",
+                f"Kya aap WhatsApp ({phone}) par reminders chahte hain? Please Yes ya No reply karein.",
+            ),
+            new_pending_state=pending_state,
+            intent="booking",
+            is_sales_lead=False,
+        )
 
     try:
         rules = booking_service.load_rules()
@@ -260,7 +303,15 @@ async def handle_booking_turn(
 
         if action == "book":
             return await _handle_book_step(
-                booking_service, platform, chat_id, user_text, lang, pending_state, rules, today
+                booking_service,
+                platform,
+                chat_id,
+                user_text,
+                lang,
+                pending_state,
+                rules,
+                today,
+                on_whatsapp_consent=on_whatsapp_consent,
             )
 
         if action == "reschedule":
@@ -288,6 +339,7 @@ async def _handle_book_step(
     pending_state: dict[str, Any] | None,
     rules: Any,
     today: date,
+    on_whatsapp_consent: WhatsAppConsentCallback | None = None,
 ) -> FlowResponse:
     state: dict[str, Any] = dict(pending_state) if pending_state else {"action": "book"}
     expecting = state.get("expecting")
@@ -479,21 +531,36 @@ async def _handle_book_step(
 
     rec = outcome.booking
     slot_str = format_slot(rec.start_dt, rules.timezone)
-    return FlowResponse(
-        reply=_msg(
+    confirmation = _msg(
+        lang,
+        f"Confirmed! Your booking is saved.\n"
+        f"• Booking ID: {rec.booking_id}\n"
+        f"• Service: {rec.service}\n"
+        f"• Slot: {slot_str}\n"
+        f"• Name: {rec.customer_name}",
+        f"Confirm ho gaya! Aapki booking save ho gayi hai.\n"
+        f"• Booking ID: {rec.booking_id}\n"
+        f"• Service: {rec.service}\n"
+        f"• Slot: {slot_str}\n"
+        f"• Name: {rec.customer_name}",
+    )
+    # Ask Instagram customers for explicit WhatsApp consent before messaging them on WhatsApp.
+    next_pending: dict[str, Any] | None = None
+    if platform == "instagram" and on_whatsapp_consent is not None:
+        consent_q = _msg(
             lang,
-            f"Confirmed! Your booking is saved.\n"
-            f"• Booking ID: {rec.booking_id}\n"
-            f"• Service: {rec.service}\n"
-            f"• Slot: {slot_str}\n"
-            f"• Name: {rec.customer_name}",
-            f"Confirm ho gaya! Aapki booking save ho gayi hai.\n"
-            f"• Booking ID: {rec.booking_id}\n"
-            f"• Service: {rec.service}\n"
-            f"• Slot: {slot_str}\n"
-            f"• Name: {rec.customer_name}",
-        ),
-        new_pending_state=None,
+            f"\n\nWould you also like booking confirmations and reminders on WhatsApp at {rec.customer_phone}? Reply Yes or No.",
+            f"\n\nKya aap booking confirmations aur reminders WhatsApp ({rec.customer_phone}) par bhi chahte hain? Yes ya No reply karein.",
+        )
+        confirmation += consent_q
+        next_pending = {
+            "action": "wa_consent",
+            "booking_id": rec.booking_id,
+            "phone": rec.customer_phone,
+        }
+    return FlowResponse(
+        reply=confirmation,
+        new_pending_state=next_pending,
         intent="booking",
         is_sales_lead=True,
     )
