@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     whatsapp_phone_number_id: str = Field(default="")
 
     instagram_access_token: str = Field(default="")
+    instagram_user_id: str = Field(default="")
     instagram_graph_base_url: str = Field(default="https://graph.instagram.com")
 
     meta_graph_api_version: str = Field(default="v27.0")

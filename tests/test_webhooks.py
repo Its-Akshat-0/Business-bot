@@ -41,6 +41,7 @@ TEST_META_SECRET = "super-secret-meta-value-never-log"
 TEST_IG_SECRET = "super-secret-ig-value-never-log"
 TEST_WA_TOKEN = "wa-test-bearer-token"
 TEST_IG_TOKEN = "ig-test-bearer-token"
+TEST_IG_USER_ID = "17841400000000001"
 TEST_PHONE_ID = "106540352242922"
 
 
@@ -57,6 +58,7 @@ def _make_settings(**overrides: Any) -> Settings:
         "whatsapp_access_token": TEST_WA_TOKEN,
         "whatsapp_phone_number_id": TEST_PHONE_ID,
         "instagram_access_token": TEST_IG_TOKEN,
+        "instagram_user_id": TEST_IG_USER_ID,
         "meta_graph_api_version": "v27.0",
         "instagram_graph_base_url": "https://graph.instagram.com",
         "handover_auto_resume_hours": 12.0,
@@ -376,7 +378,7 @@ async def test_instagram_tries_both_secrets_and_logs_which_matched(
     assert resp.json() == {"status": "ok", "queued": 1}
     assert len(recorded) == 1
     req = recorded[0]
-    assert str(req.url) == "https://graph.instagram.com/v27.0/me/messages"
+    assert str(req.url) == f"https://graph.instagram.com/v27.0/{TEST_IG_USER_ID}/messages"
     body = json.loads(req.content)
     assert body["recipient"]["id"] == "ig_user_123"
     ig_text = body["message"]["text"]

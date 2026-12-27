@@ -328,14 +328,18 @@ async def send_instagram_text(
     settings: Settings,
     recipient_id: str,
     body: str,
+    instagram_user_id: str | None = None,
 ) -> dict[str, Any]:
-    """Send a plain text DM via the Instagram API with Instagram Login."""
+    """Send a plain text DM via /{INSTAGRAM_USER_ID}/messages."""
     token = settings.instagram_access_token.strip()
-    if not token:
-        raise MessagingError("Instagram credentials missing (INSTAGRAM_ACCESS_TOKEN).")
+    ig_user_id = (instagram_user_id or settings.instagram_user_id).strip()
+    if not token or not ig_user_id:
+        raise MessagingError(
+            "Instagram credentials missing (INSTAGRAM_ACCESS_TOKEN or INSTAGRAM_USER_ID)."
+        )
 
     base_url = settings.instagram_graph_base_url.rstrip("/")
-    url = f"{base_url}/{settings.meta_graph_api_version}/me/messages"
+    url = f"{base_url}/{settings.meta_graph_api_version}/{ig_user_id}/messages"
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",

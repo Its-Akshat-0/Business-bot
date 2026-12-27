@@ -25,6 +25,7 @@ def _make_settings(**overrides: Any) -> Settings:
         "whatsapp_access_token": "wa-token",
         "whatsapp_phone_number_id": "12345",
         "instagram_access_token": "ig-token",
+        "instagram_user_id": "17841400000000001",
         "meta_graph_api_version": "v27.0",
         "whatsapp_template_lang": "en",
         "wa_tpl_booking_confirmed": "lumiraptors_booking_confirmed",
@@ -210,7 +211,7 @@ async def test_instagram_whatsapp_consent_gate() -> None:
     db.dispose()
 
     assert len(recorded) == 2
-    assert "graph.instagram.com" in recorded[0][0]
+    assert "graph.instagram.com/v27.0/17841400000000001/messages" in recorded[0][0]
     assert "graph.facebook.com" in recorded[1][0]
     assert recorded[1][1]["type"] == "template"
     assert recorded[1][1]["to"] == "919833333333"
