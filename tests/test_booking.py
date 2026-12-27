@@ -333,7 +333,7 @@ async def test_multiturn_book_view_reschedule_cancel_flow() -> None:
     )
 
     r1 = await engine.respond("whatsapp", "cust1", "I want to book a consultation")
-    assert "https://lumiraptors.com/privacy.php" in r1.reply
+    assert "privacy.php" not in r1.reply.lower()
     assert "service" in r1.reply.lower()
 
     r2 = await engine.respond("whatsapp", "cust1", "Website Development")
@@ -402,3 +402,75 @@ async def test_calendar_failure_never_confirms_and_alerts(
     assert "confirmed" not in final.reply.lower()
     assert "nothing was changed" in final.reply.lower()
     assert "ALERT_HOOK category=calendar_error" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_available_slots_exclude_calendar_and_db_bookings() -> None:
+    cal = FakeCalendarClient()
+    # Book 10:00-10:30 AM in Google Calendar (blocks 10:00 AM and 10:30 AM via 15m buffer)
+    cal.events["ev-cal-busy"] = {
+        "id": "ev-cal-busy",
+        "status": "confirmed",
+        "start": {"dateTime": "2026-12-28T10:00:00+05:30"},
+        "end": {"dateTime": "2026-12-28T10:30:00+05:30"},
+    }
+
+    # Also simulate a booked slot stored in DB at 12:00-12:30 PM (blocks 11:30 via 15m buffer too)
+    def fake_db_busy(w_start, w_end, tz, exclude_bid):
+        return [
+            (
+                datetime(2026, 12, 28, 12, 0, tzinfo=IST),
+                datetime(2026, 12, 28, 12, 30, tzinfo=IST),
+            )
+        ]
+
+    svc = BookingService(
+        calendar_client=cal,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+        db_busy_provider=fake_db_busy,
+    )
+    engine = BotEngine(
+        settings=_make_settings(),
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+    )
+
+    await engine.respond("whatsapp", "slot_u1", "Book Website Development")
+    resp = await engine.respond("whatsapp", "slot_u1", "28 Dec 2026")
+    # Booked & buffer-blocked times must NEVER appear
+    assert "10:00 AM" not in resp.reply
+    assert "10:30 AM" not in resp.reply
+    assert "11:30 AM" not in resp.reply
+    assert "12:00 PM" not in resp.reply
+    assert "12:30 PM" not in resp.reply
+    # Remaining free slots across the whole day ARE listed (more than old limit of 4!)
+    assert "11:00 AM" in resp.reply
+    assert "1:00 PM" in resp.reply
+    assert "6:30 PM" in resp.reply
+
+
+@pytest.mark.asyncio
+async def test_fully_booked_day_apologizes_and_asks_for_another_date() -> None:
+    cal = FakeCalendarClient()
+    # Block the entire Saturday 2 Jan 2027 (11:00 AM - 5:00 PM IST)
+    cal.events["ev-full-day"] = {
+        "id": "ev-full-day",
+        "status": "confirmed",
+        "start": {"dateTime": "2027-01-02T11:00:00+05:30"},
+        "end": {"dateTime": "2027-01-02T17:00:00+05:30"},
+    }
+    svc = _make_service(cal, now_dt=datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST))
+    engine = BotEngine(
+        settings=_make_settings(),
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+    )
+
+    await engine.respond("whatsapp", "full_u1", "Book Website Development")
+    resp = await engine.respond("whatsapp", "full_u1", "2027-01-02")
+    assert "sorry, all slots for 02 jan 2027 are already booked" in resp.reply.lower()
+    assert "choose another date" in resp.reply.lower()
+    pending = engine.state_store.get_pending_booking("whatsapp", "full_u1")
+    assert pending is not None
+    assert "date" not in pending
+    assert pending["expecting"] == "date"

@@ -257,7 +257,7 @@ async def test_whatsapp_signature_verification_and_reply(
     assert ok.status_code == 200
     assert ok.json() == {"status": "ok", "queued": 1}
 
-    assert len(recorded) == 1
+    assert len(recorded) == 2
     req = recorded[0]
     assert (
         str(req.url) == f"https://graph.facebook.com/v27.0/{TEST_PHONE_ID}/messages"
@@ -266,8 +266,17 @@ async def test_whatsapp_signature_verification_and_reply(
     body = json.loads(req.content)
     assert body["messaging_product"] == "whatsapp"
     assert body["to"] == "919876543210"
-    assert "https://lumiraptors.com/privacy.php" in body["text"]["body"]
-    assert "Hello LumiRaptors!" in body["text"]["body"]
+    assert body["type"] == "interactive"
+    assert body["interactive"]["type"] == "list"
+    assert body["interactive"]["action"]["button"] == "All Services"
+    assert "privacy.php" not in body["interactive"]["body"]["text"].lower()
+    rows = body["interactive"]["action"]["sections"][0]["rows"]
+    assert 1 <= len(rows) <= 10
+    assert all(len(r["title"]) <= 24 and len(r["description"]) <= 72 for r in rows)
+
+    follow_up = json.loads(recorded[1].content)
+    assert follow_up["type"] == "text"
+    assert "I can only help with LumiRaptors services, bookings" in follow_up["text"]["body"]
 
     # Logged which secret matched, never its value
     assert "META_APP_SECRET" in caplog.text
@@ -331,7 +340,7 @@ async def test_whatsapp_ignores_statuses_and_duplicates() -> None:
     assert r_status.status_code == 200 and r_status.json()["queued"] == 0
     assert r_first.status_code == 200 and r_first.json()["queued"] == 1
     assert r_dup.status_code == 200 and r_dup.json()["queued"] == 0
-    assert len(recorded) == 1
+    assert len(recorded) == 2  # Welcome list + closing follow-up sent only once
 
 
 @pytest.mark.asyncio
@@ -370,7 +379,12 @@ async def test_instagram_tries_both_secrets_and_logs_which_matched(
     assert str(req.url) == "https://graph.instagram.com/v27.0/me/messages"
     body = json.loads(req.content)
     assert body["recipient"]["id"] == "ig_user_123"
-    assert "Hi from Instagram!" in body["message"]["text"]
+    ig_text = body["message"]["text"]
+    assert "privacy.php" not in ig_text.lower()
+    assert "1. Website Development" in ig_text
+    assert "11. Financial planning & cost advisory" in ig_text
+    assert "12. Market expansion & brand" in ig_text
+    assert "\n\nI can only help with LumiRaptors services, bookings" in ig_text
 
     assert "INSTAGRAM_APP_SECRET" in caplog.text
     assert TEST_IG_SECRET not in caplog.text
@@ -494,6 +508,67 @@ async def test_api_failure_handled_gracefully() -> None:
     assert r1.status_code == 200
     assert r2.status_code == 200
     assert len(recorded) == 2
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_interactive_list_reply_feeds_into_bot() -> None:
+    recorded: list[httpx.Request] = []
+    mock_http = _build_mock_client(recorded)
+    settings = _make_settings()
+    engine = _make_bot_engine(settings)
+    # Mark first reply already sent so we see the direct LLM reply to the list selection.
+    engine.state_store.mark_first_reply_sent("whatsapp", "919876543210")
+    app = create_app(settings=settings, http_client=mock_http, bot_engine=engine)
+
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "metadata": {"phone_number_id": TEST_PHONE_ID},
+                            "messages": [
+                                {
+                                    "from": "919876543210",
+                                    "id": "wamid.LIST1",
+                                    "timestamp": "1766770000",
+                                    "type": "interactive",
+                                    "interactive": {
+                                        "type": "list_reply",
+                                        "list_reply": {
+                                            "id": "svc_ai",
+                                            "title": "AI Automation",
+                                        },
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    raw = json.dumps(payload).encode("utf-8")
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            resp = await client.post(
+                "/webhook/whatsapp",
+                content=raw,
+                headers={"X-Hub-Signature-256": _sign(raw, TEST_META_SECRET)},
+            )
+            await app.state.dispatcher.wait_idle()
+    await mock_http.aclose()
+
+    assert resp.status_code == 200
+    assert len(recorded) == 1
+    body = json.loads(recorded[0].content)
+    assert "AI Automation" in body["text"]["body"]
 
 
 @pytest.mark.asyncio

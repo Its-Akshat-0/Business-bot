@@ -60,6 +60,7 @@ class BotState(TypedDict, total=False):
     active_offers_count: int
     expired_offers_count: int
     error: str | None
+    is_first_reply: bool
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,7 @@ class BotResult:
     needs_handover: bool
     language: LanguageCode
     paused: bool
+    is_first_reply: bool = False
 
 
 _CONSULTATION_REDIRECT_INTENTS = frozenset(
@@ -516,10 +518,12 @@ class BotEngine:
         lang: LanguageCode = state.get("language", "en")
         reply = scrub_secrets(state.get("reply") or "", self._settings)
 
-        # Guarantee first automated reply discloses automation + privacy URL.
+        # Guarantee first automated reply discloses automation (no privacy link).
+        is_first_reply = False
         if not self._state_store.has_sent_first_reply(platform, chat_id):
             reply = apply_first_message_disclosure(reply, lang)
             self._state_store.mark_first_reply_sent(platform, chat_id)
+            is_first_reply = True
 
         # Persist sales leads only (strictly excludes intern/job/careers & non-sales).
         intent = str(state.get("intent") or "unknown")
@@ -560,6 +564,7 @@ class BotEngine:
             "reply": reply,
             "should_reply": True,
             "paused": pause_reason == "abuse",
+            "is_first_reply": is_first_reply,
         }
 
     async def respond(self, platform: str, chat_id: str, user_text: str) -> BotResult:
@@ -579,4 +584,5 @@ class BotEngine:
             needs_handover=bool(final_state.get("needs_handover", False)),
             language=final_state.get("language", "en"),
             paused=bool(final_state.get("paused", False)),
+            is_first_reply=bool(final_state.get("is_first_reply", False)),
         )

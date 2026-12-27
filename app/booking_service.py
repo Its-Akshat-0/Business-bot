@@ -13,6 +13,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 BookingChangeCallback = Callable[[Any, str], Awaitable[None]]
+DbBusyProvider = Callable[
+    [datetime, datetime, ZoneInfo, str | None], list[tuple[datetime, datetime]]
+]
 
 from app.booking_rules import (
     BookingRules,
@@ -139,11 +142,13 @@ class BookingService:
         hours_path: Path | None = None,
         clock: Callable[[], datetime] | None = None,
         on_booking_change: BookingChangeCallback | None = None,
+        db_busy_provider: DbBusyProvider | None = None,
     ) -> None:
         self._calendar = calendar_client
         self._hours_path = hours_path
         self._clock = clock
         self._on_booking_change = on_booking_change
+        self._db_busy_provider = db_busy_provider
         self._lock = asyncio.Lock()
 
     def load_rules(self) -> BookingRules:
@@ -161,6 +166,7 @@ class BookingService:
         window_end: datetime,
         rules: BookingRules,
         exclude_event_id: str | None = None,
+        exclude_booking_id: str | None = None,
     ) -> list[tuple[datetime, datetime]]:
         events = await self._calendar.list_events(
             time_min=window_start.isoformat(),
@@ -173,6 +179,12 @@ class BookingService:
             bounds = _parse_event_bounds(ev, rules.timezone)
             if bounds is not None:
                 busy.append(bounds)
+        if self._db_busy_provider is not None:
+            busy.extend(
+                self._db_busy_provider(
+                    window_start, window_end, rules.timezone, exclude_booking_id
+                )
+            )
         return busy
 
     async def list_customer_bookings(
@@ -210,39 +222,59 @@ class BookingService:
                 return rec
         return None
 
+    async def get_available_slots_for_date(
+        self,
+        target_date: date,
+        exclude_event_id: str | None = None,
+        exclude_booking_id: str | None = None,
+    ) -> list[datetime]:
+        """Return ALL remaining available slots on target_date (excluding Calendar + DB bookings)."""
+        rules = self.load_rules()
+        now_local = self._now(rules)
+        candidates = generate_candidate_slots(target_date, rules, now_local)
+        if not candidates:
+            return []
+
+        step_dur = timedelta(minutes=rules.slot_minutes)
+        buf_dur = timedelta(minutes=rules.buffer_minutes)
+        day_start = candidates[0] - buf_dur
+        day_end = candidates[-1] + step_dur + buf_dur
+        busy = await self._fetch_busy_intervals(
+            day_start,
+            day_end,
+            rules,
+            exclude_event_id=exclude_event_id,
+            exclude_booking_id=exclude_booking_id,
+        )
+        return [
+            cand
+            for cand in candidates
+            if not any(
+                _overlaps_with_buffer(cand, cand + step_dur, b_s, b_e, rules.buffer_minutes)
+                for b_s, b_e in busy
+            )
+        ]
+
     async def suggest_free_slots(
         self,
         target_date: date,
         preferred_time: time | None = None,
-        limit: int = 4,
+        limit: int | None = 4,
         exclude_event_id: str | None = None,
+        exclude_booking_id: str | None = None,
     ) -> list[datetime]:
-        """Return up to `limit` valid free slots on target_date (or next open days)."""
+        """Return free slots on target_date (or next open days). If limit is None, returns all."""
         rules = self.load_rules()
         now_local = self._now(rules)
         results: list[datetime] = []
-        step_dur = timedelta(minutes=rules.slot_minutes)
-        buf_dur = timedelta(minutes=rules.buffer_minutes)
 
         for offset in range(7):
             d = target_date + timedelta(days=offset)
-            candidates = generate_candidate_slots(d, rules, now_local)
-            if not candidates:
-                continue
-
-            day_start = candidates[0] - buf_dur
-            day_end = candidates[-1] + step_dur + buf_dur
-            busy = await self._fetch_busy_intervals(
-                day_start, day_end, rules, exclude_event_id=exclude_event_id
+            free_today = await self.get_available_slots_for_date(
+                d,
+                exclude_event_id=exclude_event_id,
+                exclude_booking_id=exclude_booking_id,
             )
-            free_today = [
-                cand
-                for cand in candidates
-                if not any(
-                    _overlaps_with_buffer(cand, cand + step_dur, b_s, b_e, rules.buffer_minutes)
-                    for b_s, b_e in busy
-                )
-            ]
             if not free_today:
                 continue
 
@@ -252,8 +284,11 @@ class BookingService:
 
             for slot in free_today:
                 results.append(slot)
-                if len(results) >= limit:
+                if limit is not None and len(results) >= limit:
                     return results
+
+            if limit is None and offset == 0:
+                return results
 
         return results
 
@@ -425,6 +460,7 @@ class BookingService:
                 new_end + buf,
                 rules,
                 exclude_event_id=existing.event_id,
+                exclude_booking_id=existing.booking_id,
             )
             if any(
                 _overlaps_with_buffer(new_start, new_end, b_s, b_e, rules.buffer_minutes)

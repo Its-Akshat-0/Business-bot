@@ -163,6 +163,24 @@ def _extract_phone_candidate(text: str) -> str | None:
     return None
 
 
+def _format_day_times(slots: tuple[Any, ...] | list[Any], tz: Any) -> str:
+    if not slots:
+        return ""
+    formatted = ", ".join(format_time_short(s, tz) for s in slots)
+    return f" Available slots (IST): {formatted}."
+
+
+def _fully_booked_reply(target_d: date, lang: LanguageCode) -> str:
+    date_label = target_d.strftime("%d %b %Y")
+    return _msg(
+        lang,
+        f"Sorry, all slots for {date_label} are already booked. "
+        "Please choose another date and I'll show you the available times.",
+        f"Maaf kijiye, {date_label} ke saare slots already booked hain. "
+        "Please koi aur date choose karein, main available times dikha dunga.",
+    )
+
+
 def _format_suggestions(slots: tuple[Any, ...] | list[Any], tz: Any) -> str:
     if not slots:
         return ""
@@ -454,9 +472,17 @@ async def _handle_book_step(
 
     if not state.get("time"):
         target_d = date.fromisoformat(state["date"])
-        suggestions = await booking_service.suggest_free_slots(target_d, limit=4)
+        available_slots = await booking_service.get_available_slots_for_date(target_d)
+        if not available_slots:
+            state.pop("date", None)
+            state["expecting"] = "date"
+            return FlowResponse(
+                reply=_fully_booked_reply(target_d, lang),
+                new_pending_state=state,
+                intent="booking",
+            )
         state["expecting"] = "time"
-        hint = _format_suggestions(suggestions, rules.timezone)
+        hint = _format_day_times(available_slots, rules.timezone)
         return FlowResponse(
             reply=_msg(
                 lang,
@@ -506,9 +532,20 @@ async def _handle_book_step(
 
     if not outcome.ok or outcome.booking is None:
         if outcome.error_code in ("invalid_slot", "slot_busy"):
+            target_d = date.fromisoformat(state["date"])
+            remaining = await booking_service.get_available_slots_for_date(target_d)
+            if not remaining:
+                state.pop("time", None)
+                state.pop("date", None)
+                state["expecting"] = "date"
+                return FlowResponse(
+                    reply=_fully_booked_reply(target_d, lang),
+                    new_pending_state=state,
+                    intent="booking",
+                )
             state.pop("time", None)
             state["expecting"] = "time"
-            hint = _format_suggestions(outcome.suggested_slots, rules.timezone)
+            hint = _format_day_times(remaining, rules.timezone)
             return FlowResponse(
                 reply=f"{outcome.message}{hint} "
                 + _msg(lang, "Which time would you like instead?", "Iske badle kaunsa time chahiye?"),
@@ -653,13 +690,22 @@ async def _handle_reschedule_step(
         existing = await booking_service.find_customer_booking_by_id(
             platform, chat_id, state["booking_id"]
         )
-        suggestions = await booking_service.suggest_free_slots(
+        available_slots = await booking_service.get_available_slots_for_date(
             target_d,
-            limit=4,
             exclude_event_id=existing.event_id if existing else None,
+            exclude_booking_id=existing.booking_id if existing else None,
         )
+        if not available_slots:
+            state.pop("date", None)
+            state["expecting"] = "date"
+            return FlowResponse(
+                reply=_fully_booked_reply(target_d, lang),
+                new_pending_state=state,
+                intent="booking",
+                is_sales_lead=False,
+            )
         state["expecting"] = "time"
-        hint = _format_suggestions(suggestions, rules.timezone)
+        hint = _format_day_times(available_slots, rules.timezone)
         return FlowResponse(
             reply=_msg(
                 lang,
@@ -686,9 +732,28 @@ async def _handle_reschedule_step(
                 intent="booking",
                 is_sales_lead=False,
             )
+        target_d = date.fromisoformat(state["date"])
+        existing = await booking_service.find_customer_booking_by_id(
+            platform, chat_id, state["booking_id"]
+        )
+        remaining = await booking_service.get_available_slots_for_date(
+            target_d,
+            exclude_event_id=existing.event_id if existing else None,
+            exclude_booking_id=existing.booking_id if existing else None,
+        )
+        if not remaining:
+            state.pop("time", None)
+            state.pop("date", None)
+            state["expecting"] = "date"
+            return FlowResponse(
+                reply=_fully_booked_reply(target_d, lang),
+                new_pending_state=state,
+                intent="booking",
+                is_sales_lead=False,
+            )
         state.pop("time", None)
         state["expecting"] = "time"
-        hint = _format_suggestions(outcome.suggested_slots, rules.timezone)
+        hint = _format_day_times(remaining, rules.timezone)
         return FlowResponse(
             reply=f"{outcome.message}{hint} "
             + _msg(lang, "Which time works instead?", "Iske badle kaunsa time chahiye?"),

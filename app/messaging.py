@@ -152,6 +152,91 @@ async def send_whatsapp_template(
         ) from exc
 
 
+async def send_whatsapp_interactive_list(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    to: str,
+    body_text: str,
+    button_text: str,
+    section_title: str,
+    rows: list[dict[str, str]],
+    footer_text: str | None = None,
+    phone_number_id: str | None = None,
+) -> dict[str, Any]:
+    """Send a WhatsApp Interactive List Message (max 10 rows, title <=24, desc <=72)."""
+    token = settings.whatsapp_access_token.strip()
+    target_phone_id = (phone_number_id or settings.whatsapp_phone_number_id).strip()
+    if not token or not target_phone_id:
+        raise MessagingError(
+            "WhatsApp credentials missing (WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID)."
+        )
+
+    url = (
+        f"https://graph.facebook.com/{settings.meta_graph_api_version}"
+        f"/{target_phone_id}/messages"
+    )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    interactive: dict[str, Any] = {
+        "type": "list",
+        "body": {"text": body_text},
+        "action": {
+            "button": button_text[:20],
+            "sections": [
+                {
+                    "title": section_title[:24],
+                    "rows": [
+                        {
+                            "id": row["id"],
+                            "title": row["title"][:24],
+                            "description": row.get("description", "")[:72],
+                        }
+                        for row in rows[:10]
+                    ],
+                }
+            ],
+        },
+    }
+    if footer_text:
+        interactive["footer"] = {"text": footer_text[:60]}
+
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "interactive",
+        "interactive": interactive,
+    }
+
+    try:
+        response = await client.post(url, headers=headers, json=payload)
+        response.raise_for_status()
+        data = response.json()
+        logger.info("Sent WhatsApp interactive list successfully to=%s", to)
+        return data
+    except httpx.HTTPStatusError as exc:
+        logger.error(
+            "WhatsApp interactive list API error status=%s to=%s body=%s",
+            exc.response.status_code,
+            to,
+            exc.response.text[:300],
+        )
+        raise MessagingError(
+            f"WhatsApp interactive list API returned HTTP {exc.response.status_code}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        logger.error(
+            "WhatsApp interactive list network error to=%s error=%s",
+            to,
+            type(exc).__name__,
+        )
+        raise MessagingError(
+            f"WhatsApp interactive list network error: {type(exc).__name__}"
+        ) from exc
+
+
 async def send_instagram_text(
     client: httpx.AsyncClient,
     settings: Settings,

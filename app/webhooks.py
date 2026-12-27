@@ -171,9 +171,11 @@ def parse_whatsapp_events(payload: dict[str, Any]) -> list[IncomingEvent]:
                     interactive = msg.get("interactive") or {}
                     itype = interactive.get("type")
                     if itype == "button_reply":
-                        text_body = (interactive.get("button_reply") or {}).get("title")
+                        br = interactive.get("button_reply") or {}
+                        text_body = br.get("title") or br.get("id")
                     elif itype == "list_reply":
-                        text_body = (interactive.get("list_reply") or {}).get("title")
+                        lr = interactive.get("list_reply") or {}
+                        text_body = lr.get("title") or lr.get("id")
 
                 events.append(
                     IncomingEvent(

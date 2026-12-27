@@ -139,6 +139,11 @@ def create_app(
             booking_service = BookingService(
                 calendar_client=GoogleCalendarClient(resolved_settings),
                 on_booking_change=_on_booking_change,
+                db_busy_provider=(
+                    active_persistence.get_booked_intervals
+                    if active_persistence is not None
+                    else None
+                ),
             )
             state_store = ConversationStateStore(
                 db=db,

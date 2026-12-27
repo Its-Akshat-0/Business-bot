@@ -7,8 +7,54 @@ from typing import Literal
 
 from app.config import Settings
 
-PRIVACY_URL = "https://lumiraptors.com/privacy.php"
 LanguageCode = Literal["en", "hinglish"]
+
+WELCOME_GREETING_BODY = (
+    "Hi! I'm LumiRaptors' automated assistant.\n\n"
+    "Hello! Welcome to LumiRaptors. How can we help you scale your business or project today?\n"
+    "To begin, tap below 👇 to explore All Services."
+)
+WELCOME_CLOSING_TEXT = (
+    "I can only help with LumiRaptors services, bookings (scheduling, rescheduling, and cancel), "
+    "offers, and support! How can we assist you with your business today?"
+)
+INSTAGRAM_WELCOME_SERVICES: tuple[str, ...] = (
+    "Website Development",
+    "Video Editing",
+    "Portfolio Website",
+    "Content Marketing",
+    "Research",
+    "Graphic Designing",
+    "AI Automation",
+    "Outreach",
+    "Strategy & planning",
+    "Operations & process",
+    "Financial planning & cost advisory",
+    "Market expansion & brand",
+)
+WHATSAPP_SERVICE_ROWS: tuple[dict[str, str], ...] = (
+    {"id": "svc_website", "title": "Website Development", "description": "Custom websites, e-commerce, and web apps"},
+    {"id": "svc_video", "title": "Video Editing", "description": "Precision cuts, colour grading, and sound design"},
+    {"id": "svc_portfolio", "title": "Portfolio Website", "description": "Custom personal brand portfolio websites"},
+    {"id": "svc_content", "title": "Content Marketing", "description": "Blogs, social posts, product copy, and decks"},
+    {"id": "svc_research", "title": "Research", "description": "Market, competitor, and customer research reports"},
+    {"id": "svc_graphic", "title": "Graphic Designing", "description": "Logos, brand identity, social creatives, UI graphics"},
+    {"id": "svc_ai", "title": "AI Automation", "description": "Custom AI agents, chatbots, and workflow automation"},
+    {"id": "svc_outreach", "title": "Outreach", "description": "Email, LinkedIn, and WhatsApp outreach"},
+    {"id": "svc_consulting", "title": "Consulting", "description": "Strategy, operations, finance & market expansion"},
+)
+
+
+def build_instagram_welcome_message() -> str:
+    numbered = "\n".join(
+        f"{idx}. {name}" for idx, name in enumerate(INSTAGRAM_WELCOME_SERVICES, start=1)
+    )
+    return (
+        "Hi! I'm LumiRaptors' automated assistant.\n\n"
+        "Hello! Welcome to LumiRaptors. How can we help you scale your business or project today?\n"
+        f"{numbered}\n\n"
+        f"{WELCOME_CLOSING_TEXT}"
+    )
 
 _HINGLISH_MARKERS = re.compile(
     r"\b("
@@ -118,18 +164,17 @@ def build_api_failure_reply(language: LanguageCode) -> str:
 
 
 def apply_first_message_disclosure(reply: str, language: LanguageCode) -> str:
-    """Ensure the first automated reply states it is automated and links privacy policy."""
+    """Ensure the first automated reply states it is automated (no privacy link)."""
     lower = reply.lower()
     has_automated = "automated" in lower or "auto-reply" in lower
-    has_privacy = PRIVACY_URL.lower() in lower
 
-    if has_automated and has_privacy:
+    if has_automated:
         return reply
 
     if language == "hinglish":
-        prefix = f"Namaste! Main LumiRaptors ka automated assistant hoon (Privacy: {PRIVACY_URL})."
+        prefix = "Namaste! Main LumiRaptors ka automated assistant hoon."
     else:
-        prefix = f"Hi! I'm LumiRaptors' automated assistant (Privacy: {PRIVACY_URL})."
+        prefix = "Hi! I'm LumiRaptors' automated assistant."
 
     return f"{prefix}\n\n{reply}"
 

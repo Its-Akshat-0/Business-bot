@@ -295,6 +295,39 @@ class PersistenceService:
             logger.error("Failed to update whatsapp_consent error=%s", type(exc).__name__)
             return False
 
+    def get_booked_intervals(
+        self,
+        window_start: datetime,
+        window_end: datetime,
+        tz: Any,
+        exclude_booking_id: str | None = None,
+    ) -> list[tuple[datetime, datetime]]:
+        """Return active (confirmed/rescheduled) booking intervals overlapping window."""
+        w_start_utc = window_start.astimezone(timezone.utc)
+        w_end_utc = window_end.astimezone(timezone.utc)
+        intervals: list[tuple[datetime, datetime]] = []
+        try:
+            with self._db.session() as sess:
+                rows = sess.execute(
+                    select(BookingDbRecord).where(
+                        BookingDbRecord.status.in_(("confirmed", "rescheduled"))
+                    )
+                ).scalars().all()
+                for row in rows:
+                    if exclude_booking_id and row.booking_id == exclude_booking_id:
+                        continue
+                    s_dt = row.start_dt
+                    e_dt = row.end_dt
+                    if s_dt.tzinfo is None:
+                        s_dt = s_dt.replace(tzinfo=timezone.utc)
+                    if e_dt.tzinfo is None:
+                        e_dt = e_dt.replace(tzinfo=timezone.utc)
+                    if e_dt > w_start_utc and s_dt < w_end_utc:
+                        intervals.append((s_dt.astimezone(tz), e_dt.astimezone(tz)))
+        except Exception as exc:
+            logger.error("Failed to fetch DB busy intervals error=%s", type(exc).__name__)
+        return intervals
+
     def list_sales_leads(self) -> list[dict[str, Any]]:
         """Read-only helper for tests and admin checks."""
         with self._db.session() as sess:

@@ -144,8 +144,9 @@ async def test_first_message_disclosure_sent_once_and_history_kept() -> None:
 
     r1 = await engine.respond("whatsapp", "u1", "What services do you offer?")
     assert r1.should_reply is True
+    assert r1.is_first_reply is True
     assert "automated" in r1.reply.lower()
-    assert "https://lumiraptors.com/privacy.php" in r1.reply
+    assert "privacy.php" not in r1.reply.lower()
     assert r1.intent == "services"
     assert r1.is_sales_lead is True
 
@@ -155,7 +156,8 @@ async def test_first_message_disclosure_sent_once_and_history_kept() -> None:
     assert "Job Ready Portfolio" in system_prompt
 
     r2 = await engine.respond("whatsapp", "u1", "Tell me more")
-    assert "https://lumiraptors.com/privacy.php" not in r2.reply
+    assert r2.is_first_reply is False
+    assert "privacy.php" not in r2.reply.lower()
     assert len(fake_llm.calls[1]) == 4  # system + prev user + prev assistant + new user
 
 
@@ -180,7 +182,7 @@ async def test_code_fenced_json_and_hinglish_disclosure() -> None:
     res = await engine.respond("whatsapp", "u3", "Kya services hai aapki?")
     assert res.language == "hinglish"
     assert "automated assistant hoon" in res.reply
-    assert "https://lumiraptors.com/privacy.php" in res.reply
+    assert "privacy.php" not in res.reply.lower()
     assert "Hum website" in res.reply
 
 
@@ -232,7 +234,7 @@ async def test_abuse_sends_one_calm_reply_pauses_and_alerts(
     assert first.intent == "abuse"
     assert first.is_sales_lead is False
     assert "respectful" in first.reply.lower()
-    assert "https://lumiraptors.com/privacy.php" in first.reply
+    assert "privacy.php" not in first.reply.lower()
     assert "ALERT_HOOK category=abuse" in caplog.text
 
     assert second.should_reply is False
