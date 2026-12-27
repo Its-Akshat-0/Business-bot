@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.guardrails import ensure_safe_customer_reply
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ async def send_whatsapp_text(
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
+    body = ensure_safe_customer_reply(body)
     payload = {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
@@ -345,6 +347,7 @@ async def send_instagram_text(
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
+    body = ensure_safe_customer_reply(body)
     message_obj: dict[str, Any] = {"text": body}
     if quick_replies:
         message_obj["quick_replies"] = [

@@ -33,6 +33,7 @@ from app.guardrails import (
     apply_first_message_disclosure,
     build_instagram_followup_services_message,
     build_instagram_welcome_message,
+    ensure_safe_customer_reply,
 )
 from app.messaging import (
     MessagingError,
@@ -186,6 +187,7 @@ async def handle_event(
     send_service_menu = False
     send_exit_button = False
     interactive_menu: dict[str, Any] | None = None
+    reply_buttons: list[dict[str, str]] | None = None
     if event.text and event.text.strip():
         result = await engine.respond(
             platform=event.platform,
@@ -195,11 +197,12 @@ async def handle_event(
         )
         if not result.should_reply or not result.reply:
             return
-        reply_text = result.reply
+        reply_text = ensure_safe_customer_reply(result.reply, result.language)
         send_service_menu = result.send_service_menu
         send_welcome_after = result.send_welcome_after
         send_exit_button = result.send_exit_button
         interactive_menu = result.interactive_menu
+        reply_buttons = result.reply_buttons
         send_welcome_menu = (
             result.is_first_reply
             and result.intent != "abuse"
@@ -207,6 +210,7 @@ async def handle_event(
             and not send_welcome_after
             and not send_exit_button
             and interactive_menu is None
+            and reply_buttons is None
         )
         logger.info(
             "Prepared reply platform=%s chat_id=%s intent=%s lead=%s handover=%s lang=%s first=%s",
@@ -248,6 +252,15 @@ async def handle_event(
                     button_text=interactive_menu["button_text"],
                     section_title=interactive_menu["section_title"],
                     rows=list(interactive_menu["rows"]),
+                    phone_number_id=event.phone_number_id,
+                )
+            elif reply_buttons:
+                resp_data = await send_whatsapp_reply_buttons(
+                    client=http_client,
+                    settings=settings,
+                    to=event.sender_id,
+                    body_text=reply_text,
+                    buttons=list(reply_buttons),
                     phone_number_id=event.phone_number_id,
                 )
             elif send_exit_button:

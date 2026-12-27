@@ -869,9 +869,18 @@ async def test_bare_spaced_and_lowercase_ids_in_cancel_reschedule_and_status() -
     assert rs_id.interactive_menu["rows"][-1] == {"id": "exit_booking", "title": "Exit Booking"}
     rs_date = await engine.respond("whatsapp", "u_multi", "29 Dec 2026")
     assert "time" in rs_date.reply.lower()
-    assert rs_date.interactive_menu is not None
-    assert rs_date.interactive_menu["button_text"] == "Select Time"
-    assert rs_date.interactive_menu["rows"][-1] == {"id": "exit_booking", "title": "Exit Booking"}
+    assert rs_date.reply_buttons == [
+        {"id": "period_morning", "title": "Morning"},
+        {"id": "period_afternoon", "title": "Afternoon"},
+        {"id": "period_evening", "title": "Evening"},
+    ]
+    rs_period = await engine.respond("whatsapp", "u_multi", "Afternoon", interactive_id="period_afternoon")
+    assert rs_period.interactive_menu is not None
+    assert rs_period.interactive_menu["button_text"] == "Select Time"
+    assert rs_period.interactive_menu["rows"][-2:] == [
+        {"id": "period_back", "title": "Back"},
+        {"id": "exit_booking", "title": "Exit Booking"},
+    ]
     rs_done = await engine.respond("whatsapp", "u_multi", "3:00 PM")
     assert "rescheduled" in rs_done.reply.lower()
     assert rs_done.send_welcome_after is True
@@ -1153,7 +1162,7 @@ async def test_whatsapp_interactive_date_and_time_list_selection_flow() -> None:
         ]
         assert d_rows[0]["title"] == "Tue, 29 Dec 2026"
 
-        # Step 2: Tap date_2026-12-29 -> WhatsApp receives Time Slot Interactive List (clean body!)
+        # Step 2: Tap date_2026-12-29 -> >9 free slots -> Morning/Afternoon/Evening buttons
         await handle_event(
             _wa_list_event("m_date", "date_2026-12-29", "Tue, 29 Dec 2026"),
             settings=settings,
@@ -1162,21 +1171,73 @@ async def test_whatsapp_interactive_date_and_time_list_selection_flow() -> None:
         )
         assert len(recorded) == 2
         assert recorded[1]["type"] == "interactive"
-        assert recorded[1]["interactive"]["type"] == "list"
-        assert recorded[1]["interactive"]["action"]["button"] == "Select Time"
-        assert (
-            recorded[1]["interactive"]["body"]["text"]
-            == "Please select a time slot on Tue, 29 Dec 2026 (IST):"
+        assert recorded[1]["interactive"]["type"] == "button"
+        assert recorded[1]["interactive"]["body"]["text"] == (
+            "Please choose a time window on Tue, 29 Dec 2026 (IST):"
         )
-        time_sec = recorded[1]["interactive"]["action"]["sections"][0]
+        period_btns = [
+            b["reply"] for b in recorded[1]["interactive"]["action"]["buttons"]
+        ]
+        assert period_btns == [
+            {"id": "period_morning", "title": "Morning"},
+            {"id": "period_afternoon", "title": "Afternoon"},
+            {"id": "period_evening", "title": "Evening"},
+        ]
+
+        # Step 2b: Tap Morning -> Interactive List with ONLY free Morning slots + Back + Exit
+        morning_ev = parse_whatsapp_events(
+            {
+                "object": "whatsapp_business_account",
+                "entry": [
+                    {
+                        "id": "1",
+                        "changes": [
+                            {
+                                "field": "messages",
+                                "value": {
+                                    "metadata": {"phone_number_id": "123"},
+                                    "messages": [
+                                        {
+                                            "from": "919876543210",
+                                            "id": "m_period_morning",
+                                            "timestamp": "1766770001",
+                                            "type": "interactive",
+                                            "interactive": {
+                                                "type": "button_reply",
+                                                "button_reply": {
+                                                    "id": "period_morning",
+                                                    "title": "Morning",
+                                                },
+                                            },
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        )[0]
+        await handle_event(morning_ev, settings=settings, http_client=client, bot_engine=engine)
+        assert len(recorded) == 3
+        assert recorded[2]["type"] == "interactive"
+        assert recorded[2]["interactive"]["type"] == "list"
+        assert recorded[2]["interactive"]["action"]["button"] == "Select Time"
+        assert recorded[2]["interactive"]["body"]["text"] == (
+            "Please select a morning time slot on Tue, 29 Dec 2026 (IST):"
+        )
+        time_sec = recorded[2]["interactive"]["action"]["sections"][0]
         assert time_sec["title"] == "Select Time Slot"
         t_rows = time_sec["rows"]
         assert len(t_rows) <= 10
-        assert t_rows[-1] == {"id": "exit_booking", "title": "Exit Booking"}
-        t_ids = [r["id"] for r in t_rows[:-1]]
+        assert t_rows[-2:] == [
+            {"id": "period_back", "title": "Back"},
+            {"id": "exit_booking", "title": "Exit Booking"},
+        ]
+        t_ids = [r["id"] for r in t_rows[:-2]]
         assert "slot_10:00" not in t_ids  # Booked
         assert "slot_10:30" not in t_ids  # Blocked by 15m buffer
-        assert t_ids[0] == "slot_11:00"
+        assert t_ids == ["slot_11:00", "slot_11:30", "slot_12:00", "slot_12:30"]
         assert t_rows[0]["title"] == "11:00 AM"
 
         # Step 3: Tap slot_11:00 -> advances directly to Name prompt with Exit button
@@ -1186,25 +1247,33 @@ async def test_whatsapp_interactive_date_and_time_list_selection_flow() -> None:
             http_client=client,
             bot_engine=engine,
         )
-        assert len(recorded) == 3
-        assert recorded[2]["type"] == "interactive"
-        assert recorded[2]["interactive"]["type"] == "button"
-        assert "name" in recorded[2]["interactive"]["body"]["text"].lower()
+        assert len(recorded) == 4
+        assert recorded[3]["type"] == "interactive"
+        assert recorded[3]["interactive"]["type"] == "button"
+        assert "name" in recorded[3]["interactive"]["body"]["text"].lower()
 
         # Finish booking so we can also test interactive reschedule date/time taps
         await engine.respond("whatsapp", "919876543210", "Aarav Sharma")
         done = await engine.respond("whatsapp", "919876543210", "9876543210")
         assert "confirmed" in done.reply.lower()
 
-        # Reschedule flow: date list -> tap date_2026-12-30 -> time list -> tap slot_14:00 -> rescheduled!
+        # Reschedule flow: date list -> tap date_2026-12-30 -> Afternoon -> slot_14:00 -> rescheduled!
         rs1 = await engine.respond("whatsapp", "919876543210", "reschedule my booking")
         assert rs1.interactive_menu is not None
         assert rs1.interactive_menu["button_text"] == "Select Date"
         rs2 = await engine.respond(
             "whatsapp", "919876543210", "Wed, 30 Dec 2026", interactive_id="date_2026-12-30"
         )
-        assert rs2.interactive_menu is not None
-        assert rs2.interactive_menu["button_text"] == "Select Time"
+        assert rs2.reply_buttons == [
+            {"id": "period_morning", "title": "Morning"},
+            {"id": "period_afternoon", "title": "Afternoon"},
+            {"id": "period_evening", "title": "Evening"},
+        ]
+        rs2b = await engine.respond(
+            "whatsapp", "919876543210", "Afternoon", interactive_id="period_afternoon"
+        )
+        assert rs2b.interactive_menu is not None
+        assert rs2b.interactive_menu["button_text"] == "Select Time"
         rs3 = await engine.respond(
             "whatsapp", "919876543210", "2:00 PM", interactive_id="slot_14:00"
         )
@@ -1281,3 +1350,77 @@ async def test_reminder_handle_booking_change_does_not_duplicate_confirmation() 
         await rem.handle_booking_change(outcome.booking, "confirmed")
     db.dispose()
     assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_period_buttons_hide_empty_windows_and_support_back() -> None:
+    cal = FakeCalendarClient()
+    # Block Evening (4:30-5:00 PM) on Mon 28 Dec -> leaves 6 Morning + 6 Afternoon = 12 slots (>9)
+    cal.events["ev-eve-block"] = {
+        "id": "ev-eve-block",
+        "status": "confirmed",
+        "start": {"dateTime": "2026-12-28T16:30:00+05:30"},
+        "end": {"dateTime": "2026-12-28T17:00:00+05:30"},
+    }
+    svc = _make_service(cal, now_dt=datetime(2026, 12, 27, 9, 0, tzinfo=IST))
+    engine = BotEngine(
+        settings=_make_settings(),
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, tzinfo=IST),
+    )
+
+    await engine.respond("whatsapp", "p_u1", "Book Website Development")
+    p_resp = await engine.respond("whatsapp", "p_u1", "2026-12-28")
+    # Only Morning & Afternoon remain -> Evening button omitted, Exit button included as 3rd
+    assert p_resp.reply_buttons == [
+        {"id": "period_morning", "title": "Morning"},
+        {"id": "period_afternoon", "title": "Afternoon"},
+        {"id": "exit_booking", "title": "Exit"},
+    ]
+    assert "AM" not in p_resp.reply and "PM" not in p_resp.reply
+
+    # Tap Afternoon -> ALL unbooked Afternoon slots (excludes 4:30 PM & 4:00 PM buffer)
+    aft = await engine.respond("whatsapp", "p_u1", "Afternoon", interactive_id="period_afternoon")
+    assert aft.interactive_menu is not None
+    assert "AM" not in aft.reply and "PM" not in aft.reply
+    a_ids = [r["id"] for r in aft.interactive_menu["rows"][:-2]]
+    assert a_ids == [
+        "slot_13:00",
+        "slot_13:30",
+        "slot_14:00",
+        "slot_14:30",
+        "slot_15:00",
+        "slot_15:30",
+    ]
+    assert aft.interactive_menu["rows"][-2:] == [
+        {"id": "period_back", "title": "Back"},
+        {"id": "exit_booking", "title": "Exit Booking"},
+    ]
+
+    # Tap Back -> returns period buttons again
+    back = await engine.respond("whatsapp", "p_u1", "Back", interactive_id="period_back")
+    assert back.reply_buttons == [
+        {"id": "period_morning", "title": "Morning"},
+        {"id": "period_afternoon", "title": "Afternoon"},
+        {"id": "exit_booking", "title": "Exit"},
+    ]
+
+    # Add 2:00-2:30 PM booking -> total drops to 9 open slots -> direct "Select Time" list!
+    cal.events["ev-2pm"] = {
+        "id": "ev-2pm",
+        "status": "confirmed",
+        "start": {"dateTime": "2026-12-28T14:00:00+05:30"},
+        "end": {"dateTime": "2026-12-28T14:30:00+05:30"},
+    }
+    await engine.respond("whatsapp", "p_u2", "Book Website Development")
+    direct = await engine.respond("whatsapp", "p_u2", "2026-12-28")
+    assert direct.reply_buttons is None
+    assert direct.interactive_menu is not None
+    assert direct.interactive_menu["button_text"] == "Select Time"
+    assert direct.interactive_menu["rows"][-1] == {"id": "exit_booking", "title": "Exit Booking"}
+    d_ids = [r["id"] for r in direct.interactive_menu["rows"][:-1]]
+    assert len(d_ids) == 9
+    assert "slot_13:30" not in d_ids
+    assert "slot_14:00" not in d_ids
+    assert "slot_14:30" not in d_ids
+    assert "slot_16:30" not in d_ids

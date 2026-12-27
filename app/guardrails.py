@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Literal
 
 from app.config import Settings
 
+logger = logging.getLogger(__name__)
+
 LanguageCode = Literal["en", "hinglish"]
+
+SAFE_PARSE_FALLBACK_EN = (
+    "I'm happy to help with LumiRaptors services, bookings, offers, or support. "
+    "Could you please rephrase what you're looking for?"
+)
+SAFE_PARSE_FALLBACK_HINGLISH = (
+    "Main LumiRaptors ki services, bookings, offers ya support mein madad karne ke liye ready hoon. "
+    "Kya aap apna sawal thoda clear bata sakte hain?"
+)
 
 WELCOME_GREETING_BODY = (
     "Hello! Welcome to LumiRaptors. How can we help you scale your business or project today?\n"
@@ -201,6 +213,30 @@ def build_api_failure_reply(language: LanguageCode) -> str:
 def apply_first_message_disclosure(reply: str, language: LanguageCode) -> str:
     """Return reply unchanged (repeated automated intro line removed)."""
     return reply
+
+
+def looks_like_raw_reply_dict(text: str) -> bool:
+    """Return True if text starts with '{' and contains 'reply' or \"reply\"."""
+    stripped = (text or "").lstrip()
+    if not stripped.startswith("{"):
+        return False
+    lower = stripped.lower()
+    return "'reply'" in lower or '"reply"' in lower
+
+
+def ensure_safe_customer_reply(text: str, language: LanguageCode = "en") -> str:
+    """Hard guardrail: never send a raw LLM JSON/dict blob to a customer."""
+    if looks_like_raw_reply_dict(text):
+        logger.error(
+            "Blocked raw JSON/dict payload from reaching customer (length=%d)",
+            len(text),
+        )
+        return (
+            SAFE_PARSE_FALLBACK_HINGLISH
+            if language == "hinglish"
+            else SAFE_PARSE_FALLBACK_EN
+        )
+    return text
 
 
 def scrub_secrets(text: str, settings: Settings) -> str:

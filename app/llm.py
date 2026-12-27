@@ -8,13 +8,35 @@ gemini-3.5-flash-lite restrict custom sampling arguments.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from langchain.chat_models import init_chat_model
+from pydantic import BaseModel, Field
 
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
+
+
+class StructuredBotReply(BaseModel):
+    """Strict structured JSON schema enforced on LLM responses."""
+
+    reply: str = Field(description="Short customer-facing reply message.")
+    intent: str = Field(
+        default="faq",
+        description=(
+            "One of: faq, services, hours, offer, careers, pricing, booking, "
+            "contact, collaboration, off_topic, complaint, handover, unknown."
+        ),
+    )
+    needs_handover: bool = Field(
+        default=False,
+        description="Always false under current routing policy.",
+    )
+    language: Literal["en", "hinglish"] = Field(
+        default="en",
+        description="Reply language matching the customer message.",
+    )
 
 
 def build_chat_model(settings: Settings) -> Any:

@@ -289,3 +289,102 @@ def test_detect_language_english_and_hinglish() -> None:
     assert detect_language("What are your business hours?") == "en"
     assert detect_language("Aapka office kab khulta hai?") == "hinglish"
     assert detect_language("Price kitna hai?") == "hinglish"
+
+
+def test_parse_llm_json_handles_single_quoted_dict_regex_and_guardrail(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.graph import _parse_llm_json
+    from app.guardrails import SAFE_PARSE_FALLBACK_EN, ensure_safe_customer_reply
+
+    # 1) Single-quoted Python dict with lowercase JSON boolean (exact production bug)
+    single_quoted = (
+        "{'reply': 'We offer Website Development and AI Automation!', "
+        "'intent': 'services', 'needs_handover': false, 'language': 'en'}"
+    )
+    parsed = _parse_llm_json(single_quoted, fallback_language="en")
+    assert parsed["reply"] == "We offer Website Development and AI Automation!"
+    assert parsed["intent"] == "services"
+    assert parsed["needs_handover"] is False
+    assert parsed["language"] == "en"
+
+    # 2) Malformed/truncated dict falls back to regex extraction of ONLY reply
+    truncated = "{'reply': 'We\\'ll be glad to help with your project!', 'intent': 'services'"
+    parsed_trunc = _parse_llm_json(truncated, fallback_language="en")
+    assert parsed_trunc["reply"] == "We'll be glad to help with your project!"
+
+    # 3) Completely unparseable raw dict starting with '{' containing 'reply' -> hard fallback
+    broken = "{'reply': unquoted_broken_payload, 'intent': 'services'}"
+    with caplog.at_level(logging.ERROR):
+        parsed_broken = _parse_llm_json(broken, fallback_language="en")
+    assert parsed_broken["reply"] == SAFE_PARSE_FALLBACK_EN
+    assert not parsed_broken["reply"].startswith("{")
+    assert "Blocked raw JSON/dict payload" in caplog.text
+
+    # 4) Hard guardrail blocks both single-quoted and double-quoted raw payloads
+    assert ensure_safe_customer_reply('{"reply": "raw"}', "en") == SAFE_PARSE_FALLBACK_EN
+    assert ensure_safe_customer_reply("{'reply': 'raw'}", "en") == SAFE_PARSE_FALLBACK_EN
+
+
+@pytest.mark.asyncio
+async def test_llm_structured_output_and_outbound_messaging_guardrail() -> None:
+    import httpx
+    from app.guardrails import SAFE_PARSE_FALLBACK_EN
+    from app.llm import StructuredBotReply
+    from app.messaging import send_instagram_text, send_whatsapp_text
+
+    class _StructuredFakeLLM:
+        def __init__(self) -> None:
+            self.schema_used = None
+
+        def with_structured_output(self, schema: Any) -> Any:
+            self.schema_used = schema
+            outer = self
+
+            class _Runner:
+                async def ainvoke(self, messages: list[Any]) -> StructuredBotReply:
+                    return StructuredBotReply(
+                        reply="We build custom websites and AI automations.",
+                        intent="services",
+                        needs_handover=False,
+                        language="en",
+                    )
+
+            return _Runner()
+
+        async def ainvoke(self, messages: list[Any]) -> Any:
+            raise AssertionError("Should have used with_structured_output")
+
+    fake_structured = _StructuredFakeLLM()
+    engine = BotEngine(settings=_make_settings(), llm=fake_structured)
+    res = await engine.respond("whatsapp", "struct_u", "What services do you offer?")
+    assert fake_structured.schema_used is StructuredBotReply
+    assert res.reply == "We build custom websites and AI automations."
+    assert res.intent == "services"
+
+    # Belt-and-suspenders guardrail directly inside WhatsApp & Instagram senders
+    sent_bodies: list[str] = []
+
+    async def mock_send(request: httpx.Request) -> httpx.Response:
+        data = json.loads(request.content)
+        if "text" in data:
+            sent_bodies.append(data["text"]["body"])
+        else:
+            sent_bodies.append(data["message"]["text"])
+        return httpx.Response(200, json={"messages": [{"id": "out.1"}], "message_id": "mid.1"})
+
+    settings = _make_settings(
+        whatsapp_access_token="wa-tok",
+        whatsapp_phone_number_id="123",
+        instagram_access_token="ig-tok",
+        instagram_user_id="456",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_send)) as client:
+        await send_whatsapp_text(
+            client, settings, "919876543210", "{'reply': 'leak', 'intent': 'services'}"
+        )
+        await send_instagram_text(
+            client, settings, "ig_1", '{"reply": "leak", "intent": "services"}'
+        )
+
+    assert sent_bodies == [SAFE_PARSE_FALLBACK_EN, SAFE_PARSE_FALLBACK_EN]

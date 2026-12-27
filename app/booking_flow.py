@@ -153,6 +153,176 @@ class FlowResponse:
     send_service_menu: bool = False
     send_exit_button: bool = False
     interactive_menu: dict[str, Any] | None = None
+    reply_buttons: list[dict[str, str]] | None = None
+
+
+_PERIOD_BACK_ID = "period_back"
+_PERIOD_DEFS: tuple[tuple[str, str, str], ...] = (
+    ("morning", "period_morning", "Morning"),
+    ("afternoon", "period_afternoon", "Afternoon"),
+    ("evening", "period_evening", "Evening"),
+)
+_PERIOD_LABELS: dict[str, str] = {key: label for key, _, label in _PERIOD_DEFS}
+_PERIOD_ID_TO_KEY: dict[str, str] = {pid: key for key, pid, _ in _PERIOD_DEFS}
+_PERIOD_TEXT_RE = re.compile(r"^\s*(morning|afternoon|evening)\s*$", re.IGNORECASE)
+_BACK_RE = re.compile(r"^\s*back\s*$", re.IGNORECASE)
+
+
+def _bucket_slots_by_period(
+    slots: list[Any], tz: Any
+) -> dict[str, list[Any]]:
+    """Split sorted slots into Morning (<13:00), Afternoon (13:00-16:29), Evening (>=16:30)."""
+    buckets: dict[str, list[Any]] = {"morning": [], "afternoon": [], "evening": []}
+    for slot in slots:
+        t = slot.astimezone(tz).time()
+        if t < time(13, 0):
+            buckets["morning"].append(slot)
+        elif t < time(16, 30):
+            buckets["afternoon"].append(slot)
+        else:
+            buckets["evening"].append(slot)
+    return buckets
+
+
+def _resolve_period_from_input(
+    user_text: str, interactive_id: str | None
+) -> str | None:
+    if interactive_id and interactive_id in _PERIOD_ID_TO_KEY:
+        return _PERIOD_ID_TO_KEY[interactive_id]
+    m = _PERIOD_TEXT_RE.match(user_text or "")
+    if m:
+        return m.group(1).lower()
+    return None
+
+
+def _build_period_selection_response(
+    lang: LanguageCode,
+    state: dict[str, Any],
+    target_d: date,
+    buckets: dict[str, list[Any]],
+    intro_text: str,
+    is_sales_lead: bool = True,
+) -> FlowResponse:
+    """Build WhatsApp quick-reply buttons for non-empty time windows (max 3 buttons)."""
+    state["expecting"] = "time_period"
+    state.pop("period", None)
+    state.pop("offered_slots", None)
+    buttons: list[dict[str, str]] = [
+        {"id": pid, "title": label}
+        for key, pid, label in _PERIOD_DEFS
+        if buckets.get(key)
+    ]
+    # Meta allows at most 3 reply buttons; attach Exit when <= 2 windows remain.
+    if len(buttons) <= 2:
+        buttons.append({"id": EXIT_BOOKING_ID, "title": "Exit"})
+    return FlowResponse(
+        reply=intro_text,
+        new_pending_state=state,
+        intent="booking",
+        is_sales_lead=is_sales_lead,
+        reply_buttons=buttons[:3],
+    )
+
+
+def _build_time_or_period_response(
+    platform: str,
+    lang: LanguageCode,
+    state: dict[str, Any],
+    target_d: date,
+    available_slots: list[Any],
+    tz: Any,
+    intro_text: str,
+    period_intro_text: str,
+    is_sales_lead: bool = True,
+    selected_period: str | None = None,
+) -> FlowResponse:
+    """Show exact slots directly when <= 9 fit with Exit; else two-step window -> slots."""
+    if platform != "whatsapp":
+        return _build_time_selection_response(
+            platform,
+            lang,
+            state,
+            target_d,
+            available_slots,
+            tz,
+            intro_text,
+            is_sales_lead=is_sales_lead,
+        )
+
+    if len(available_slots) <= 9 and selected_period is None:
+        state.pop("period", None)
+        return _build_time_selection_response(
+            platform,
+            lang,
+            state,
+            target_d,
+            available_slots,
+            tz,
+            intro_text,
+            is_sales_lead=is_sales_lead,
+            include_back=False,
+        )
+
+    buckets = _bucket_slots_by_period(available_slots, tz)
+    non_empty_keys = [key for key, _, _ in _PERIOD_DEFS if buckets[key]]
+
+    if selected_period is not None:
+        period_slots = buckets.get(selected_period, [])
+        if period_slots:
+            state["period"] = selected_period
+            label = _PERIOD_LABELS[selected_period]
+            return _build_time_selection_response(
+                platform,
+                lang,
+                state,
+                target_d,
+                period_slots,
+                tz,
+                _msg(
+                    lang,
+                    f"Please select a {label.lower()} time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                    f"{target_d.strftime('%a, %d %b %Y')} ke liye {label.lower()} time slot chunein (IST):",
+                ),
+                is_sales_lead=is_sales_lead,
+                include_back=(len(non_empty_keys) > 1),
+            )
+        if len(available_slots) <= 9:
+            state.pop("period", None)
+            return _build_time_selection_response(
+                platform,
+                lang,
+                state,
+                target_d,
+                available_slots,
+                tz,
+                intro_text,
+                is_sales_lead=is_sales_lead,
+                include_back=False,
+            )
+
+    if len(non_empty_keys) == 1:
+        only_key = non_empty_keys[0]
+        state["period"] = only_key
+        return _build_time_selection_response(
+            platform,
+            lang,
+            state,
+            target_d,
+            buckets[only_key],
+            tz,
+            intro_text,
+            is_sales_lead=is_sales_lead,
+            include_back=False,
+        )
+
+    return _build_period_selection_response(
+        lang,
+        state,
+        target_d,
+        buckets,
+        period_intro_text,
+        is_sales_lead=is_sales_lead,
+    )
 
 
 def _build_date_selection_response(
@@ -220,20 +390,26 @@ def _build_time_selection_response(
     tz: Any,
     intro_text: str,
     is_sales_lead: bool = True,
+    include_back: bool = False,
 ) -> FlowResponse:
     """Build WhatsApp Interactive List or Instagram numbered list for free time slots."""
     state["expecting"] = "time"
     state["offered_slots"] = [s.astimezone(tz).strftime("%H:%M") for s in available_slots]
 
     if platform == "whatsapp":
+        nav_rows: list[dict[str, str]] = []
+        if include_back:
+            nav_rows.append({"id": _PERIOD_BACK_ID, "title": "Back"})
+        nav_rows.append({"id": EXIT_BOOKING_ID, "title": "Exit Booking"})
+        max_slot_rows = 10 - len(nav_rows)
         rows = [
             {
                 "id": f"slot_{s.astimezone(tz).strftime('%H:%M')}",
                 "title": format_time_short(s, tz),
             }
-            for s in available_slots[:9]
+            for s in available_slots[:max_slot_rows]
         ]
-        rows.append({"id": EXIT_BOOKING_ID, "title": "Exit Booking"})
+        rows.extend(nav_rows)
         return FlowResponse(
             reply=intro_text,
             new_pending_state=state,
@@ -650,7 +826,69 @@ async def _handle_book_step(
                 ),
             )
 
-    if expecting == "time" or not state.get("time"):
+    if expecting in ("time_period", "time") or not state.get("time"):
+        if expecting == "time" and (interactive_id == _PERIOD_BACK_ID or _BACK_RE.match(user_text)):
+            target_d = date.fromisoformat(state["date"])
+            avail_slots = await booking_service.get_available_slots_for_date(target_d)
+            if not avail_slots:
+                state.pop("date", None)
+                state.pop("period", None)
+                avail_dates = await booking_service.get_available_dates(limit=7)
+                return _build_date_selection_response(
+                    platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
+                )
+            return _build_time_or_period_response(
+                platform,
+                lang,
+                state,
+                target_d,
+                avail_slots,
+                rules.timezone,
+                _msg(
+                    lang,
+                    f"Please select a time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                    f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time slot chunein (IST):",
+                ),
+                _msg(
+                    lang,
+                    f"Please choose a time window on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                    f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time window chunein (IST):",
+                ),
+                selected_period=None,
+            )
+
+        if expecting == "time_period":
+            picked_period = _resolve_period_from_input(user_text, interactive_id)
+            if picked_period is not None:
+                target_d = date.fromisoformat(state["date"])
+                avail_slots = await booking_service.get_available_slots_for_date(target_d)
+                if not avail_slots:
+                    state.pop("date", None)
+                    state.pop("period", None)
+                    avail_dates = await booking_service.get_available_dates(limit=7)
+                    return _build_date_selection_response(
+                        platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
+                    )
+                return _build_time_or_period_response(
+                    platform,
+                    lang,
+                    state,
+                    target_d,
+                    avail_slots,
+                    rules.timezone,
+                    _msg(
+                        lang,
+                        f"Please select a time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                        f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time slot chunein (IST):",
+                    ),
+                    _msg(
+                        lang,
+                        f"Please choose a time window on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                        f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time window chunein (IST):",
+                    ),
+                    selected_period=picked_period,
+                )
+
         parsed_time = _resolve_time_from_input(
             user_text,
             interactive_id,
@@ -659,16 +897,18 @@ async def _handle_book_step(
         if parsed_time is not None:
             state["time"] = parsed_time.strftime("%H:%M")
             state.pop("offered_slots", None)
-        elif expecting == "time":
+            state.pop("period", None)
+        elif expecting in ("time_period", "time"):
             target_d = date.fromisoformat(state["date"])
             avail_slots = await booking_service.get_available_slots_for_date(target_d)
             if not avail_slots:
                 state.pop("date", None)
+                state.pop("period", None)
                 avail_dates = await booking_service.get_available_dates(limit=7)
                 return _build_date_selection_response(
                     platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
                 )
-            return _build_time_selection_response(
+            return _build_time_or_period_response(
                 platform,
                 lang,
                 state,
@@ -680,6 +920,12 @@ async def _handle_book_step(
                     "Please select an available time slot (or type with AM/PM):",
                     "Please ek available time slot chunein (ya AM/PM ke saath likhein):",
                 ),
+                _msg(
+                    lang,
+                    f"Please choose a time window on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                    f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time window chunein (IST):",
+                ),
+                selected_period=state.get("period") if expecting == "time" else None,
             )
 
     if expecting == "name" and not state.get("name"):
@@ -756,7 +1002,7 @@ async def _handle_book_step(
             return _build_date_selection_response(
                 platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
             )
-        return _build_time_selection_response(
+        return _build_time_or_period_response(
             platform,
             lang,
             state,
@@ -767,6 +1013,11 @@ async def _handle_book_step(
                 lang,
                 f"Please select a time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
                 f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time slot chunein (IST):",
+            ),
+            _msg(
+                lang,
+                f"Please choose a time window on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time window chunein (IST):",
             ),
         )
 
@@ -821,7 +1072,7 @@ async def _handle_book_step(
                     platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
                 )
             state.pop("time", None)
-            return _build_time_selection_response(
+            return _build_time_or_period_response(
                 platform,
                 lang,
                 state,
@@ -833,6 +1084,12 @@ async def _handle_book_step(
                     lang,
                     "Which time would you like instead?",
                     "Iske badle kaunsa time chahiye?",
+                ),
+                f"{outcome.message} "
+                + _msg(
+                    lang,
+                    "Please choose a time window:",
+                    "Please ek time window chunein:",
                 ),
             )
         if outcome.error_code == "invalid_phone":
@@ -941,7 +1198,103 @@ async def _handle_reschedule_step(
             state["date"] = parsed_date.isoformat()
             state.pop("offered_dates", None)
 
-    if expecting == "time" or not state.get("time"):
+    if expecting in ("time_period", "time") or not state.get("time"):
+        if expecting == "time" and (interactive_id == _PERIOD_BACK_ID or _BACK_RE.match(user_text)):
+            target_d = date.fromisoformat(state["date"])
+            existing = await booking_service.find_customer_booking_by_id(
+                platform, chat_id, state["booking_id"]
+            )
+            available_slots = await booking_service.get_available_slots_for_date(
+                target_d,
+                exclude_event_id=existing.event_id if existing else None,
+                exclude_booking_id=existing.booking_id if existing else None,
+            )
+            if not available_slots:
+                state.pop("date", None)
+                state.pop("period", None)
+                avail_dates = await booking_service.get_available_dates(
+                    limit=7,
+                    exclude_event_id=existing.event_id if existing else None,
+                    exclude_booking_id=existing.booking_id if existing else None,
+                )
+                return _build_date_selection_response(
+                    platform,
+                    lang,
+                    state,
+                    avail_dates,
+                    _fully_booked_reply(target_d, lang),
+                    is_sales_lead=False,
+                )
+            return _build_time_or_period_response(
+                platform,
+                lang,
+                state,
+                target_d,
+                available_slots,
+                rules.timezone,
+                _msg(
+                    lang,
+                    f"Please select a new time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                    f"{target_d.strftime('%a, %d %b %Y')} ke liye naya time slot chunein (IST):",
+                ),
+                _msg(
+                    lang,
+                    f"Please choose a time window on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                    f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time window chunein (IST):",
+                ),
+                is_sales_lead=False,
+                selected_period=None,
+            )
+
+        if expecting == "time_period":
+            picked_period = _resolve_period_from_input(user_text, interactive_id)
+            if picked_period is not None:
+                target_d = date.fromisoformat(state["date"])
+                existing = await booking_service.find_customer_booking_by_id(
+                    platform, chat_id, state["booking_id"]
+                )
+                available_slots = await booking_service.get_available_slots_for_date(
+                    target_d,
+                    exclude_event_id=existing.event_id if existing else None,
+                    exclude_booking_id=existing.booking_id if existing else None,
+                )
+                if not available_slots:
+                    state.pop("date", None)
+                    state.pop("period", None)
+                    avail_dates = await booking_service.get_available_dates(
+                        limit=7,
+                        exclude_event_id=existing.event_id if existing else None,
+                        exclude_booking_id=existing.booking_id if existing else None,
+                    )
+                    return _build_date_selection_response(
+                        platform,
+                        lang,
+                        state,
+                        avail_dates,
+                        _fully_booked_reply(target_d, lang),
+                        is_sales_lead=False,
+                    )
+                return _build_time_or_period_response(
+                    platform,
+                    lang,
+                    state,
+                    target_d,
+                    available_slots,
+                    rules.timezone,
+                    _msg(
+                        lang,
+                        f"Please select a new time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                        f"{target_d.strftime('%a, %d %b %Y')} ke liye naya time slot chunein (IST):",
+                    ),
+                    _msg(
+                        lang,
+                        f"Please choose a time window on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                        f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time window chunein (IST):",
+                    ),
+                    is_sales_lead=False,
+                    selected_period=picked_period,
+                )
+
         parsed_time = _resolve_time_from_input(
             user_text,
             interactive_id,
@@ -950,6 +1303,7 @@ async def _handle_reschedule_step(
         if parsed_time is not None:
             state["time"] = parsed_time.strftime("%H:%M")
             state.pop("offered_slots", None)
+            state.pop("period", None)
 
     # Resolve booking ID strictly among THIS customer's own bookings.
     if not state.get("booking_id"):
@@ -1031,7 +1385,7 @@ async def _handle_reschedule_step(
                 _fully_booked_reply(target_d, lang),
                 is_sales_lead=False,
             )
-        return _build_time_selection_response(
+        return _build_time_or_period_response(
             platform,
             lang,
             state,
@@ -1042,6 +1396,11 @@ async def _handle_reschedule_step(
                 lang,
                 f"Please select a new time slot on {target_d.strftime('%a, %d %b %Y')} (IST):",
                 f"{target_d.strftime('%a, %d %b %Y')} ke liye naya time slot chunein (IST):",
+            ),
+            _msg(
+                lang,
+                f"Please choose a time window on {target_d.strftime('%a, %d %b %Y')} (IST):",
+                f"{target_d.strftime('%a, %d %b %Y')} ke liye ek time window chunein (IST):",
             ),
             is_sales_lead=False,
         )
@@ -1087,7 +1446,7 @@ async def _handle_reschedule_step(
                 is_sales_lead=False,
             )
         state.pop("time", None)
-        return _build_time_selection_response(
+        return _build_time_or_period_response(
             platform,
             lang,
             state,
@@ -1096,6 +1455,8 @@ async def _handle_reschedule_step(
             rules.timezone,
             f"{outcome.message} "
             + _msg(lang, "Which time works instead?", "Iske badle kaunsa time chahiye?"),
+            f"{outcome.message} "
+            + _msg(lang, "Please choose a time window:", "Please ek time window chunein:"),
             is_sales_lead=False,
         )
 

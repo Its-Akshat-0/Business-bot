@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import re
@@ -29,13 +30,15 @@ from app.guardrails import (
     build_api_failure_reply,
     build_injection_refusal,
     detect_language,
+    ensure_safe_customer_reply,
     is_abusive,
     is_careers_query,
     is_prompt_injection_or_data_probe,
+    looks_like_raw_reply_dict,
     scrub_secrets,
 )
 from app.knowledge import IST, load_knowledge
-from app.llm import build_chat_model, extract_message_text
+from app.llm import StructuredBotReply, build_chat_model, extract_message_text
 from app.persistence import PersistenceService
 from app.state_store import ConversationStateStore
 
@@ -67,6 +70,7 @@ class BotState(TypedDict, total=False):
     send_service_menu: bool
     send_exit_button: bool
     interactive_menu: dict[str, Any] | None
+    reply_buttons: list[dict[str, str]] | None
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,7 @@ class BotResult:
     send_service_menu: bool = False
     send_exit_button: bool = False
     interactive_menu: dict[str, Any] | None = None
+    reply_buttons: list[dict[str, str]] | None = None
 
 
 _CONSULTATION_REDIRECT_INTENTS = frozenset(
@@ -228,32 +233,123 @@ def _build_system_prompt(
     )
 
 
-def _parse_llm_json(raw_text: str, fallback_language: LanguageCode) -> dict[str, Any]:
+_JSON_LITERAL_RE = re.compile(r"(:\s*)(true|false|null)\b")
+_JSON_TO_PY_LITERAL = {"true": "True", "false": "False", "null": "None"}
+_REPLY_DOUBLE_RE = re.compile(r'"reply"\s*:\s*"((?:\\.|[^"\\])*)"', re.DOTALL)
+_REPLY_SINGLE_RE = re.compile(r"'reply'\s*:\s*'((?:\\.|[^'\\])*)'", re.DOTALL)
+
+
+def _normalize_parsed_dict(
+    parsed: dict[str, Any], fallback_language: LanguageCode, _depth: int = 0
+) -> dict[str, Any] | None:
+    raw_reply = parsed.get("reply")
+    if not isinstance(raw_reply, str):
+        return None
+    reply_val = raw_reply.strip()
+    if not reply_val:
+        return None
+    if _depth < 2 and looks_like_raw_reply_dict(reply_val):
+        nested = _parse_llm_json(reply_val, fallback_language=fallback_language, _depth=_depth + 1)
+        reply_val = ensure_safe_customer_reply(nested["reply"], fallback_language)
+    else:
+        reply_val = ensure_safe_customer_reply(reply_val, fallback_language)
+    lang = parsed.get("language")
+    return {
+        "reply": reply_val,
+        "intent": str(parsed.get("intent") or "faq").strip().lower(),
+        "needs_handover": bool(parsed.get("needs_handover", False)),
+        "handover_reason": (
+            str(parsed.get("handover_reason")).strip().lower()
+            if parsed.get("handover_reason")
+            else None
+        ),
+        "language": lang if lang in ("en", "hinglish") else fallback_language,
+    }
+
+
+def _extract_reply_regex(text: str) -> str | None:
+    for pattern in (_REPLY_DOUBLE_RE, _REPLY_SINGLE_RE):
+        match = pattern.search(text)
+        if not match:
+            continue
+        raw = match.group(1)
+        unescaped = (
+            raw.replace(r"\"", '"')
+            .replace(r"\'", "'")
+            .replace(r"\n", "\n")
+            .replace(r"\r", "\r")
+            .replace(r"\t", "\t")
+            .replace(r"\\", "\\")
+        ).strip()
+        if unescaped:
+            return unescaped
+    return None
+
+
+def _parse_llm_json(
+    raw_text: str, fallback_language: LanguageCode, _depth: int = 0
+) -> dict[str, Any]:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
 
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str):
-            lang = parsed.get("language")
-            return {
-                "reply": parsed["reply"].strip(),
-                "intent": str(parsed.get("intent") or "faq").strip().lower(),
-                "needs_handover": bool(parsed.get("needs_handover", False)),
-                "handover_reason": (
-                    str(parsed.get("handover_reason")).strip().lower()
-                    if parsed.get("handover_reason")
-                    else None
-                ),
-                "language": lang if lang in ("en", "hinglish") else fallback_language,
-            }
-    except json.JSONDecodeError:
-        pass
+    candidates: list[str] = [cleaned]
+    if "{" in cleaned and "}" in cleaned:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start < end:
+            sub = cleaned[start : end + 1]
+            if sub != cleaned:
+                candidates.append(sub)
 
-    # Safe fallback if provider returned plain prose instead of JSON.
+    # 1) Strict JSON parsing (double quotes)
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                normalized = _normalize_parsed_dict(parsed, fallback_language, _depth=_depth)
+                if normalized is not None:
+                    return normalized
+        except json.JSONDecodeError:
+            continue
+
+    # 2) Python dict fallback via ast.literal_eval (handles single quotes & JSON true/false/null)
+    for cand in candidates:
+        lit_variants = [
+            cand,
+            _JSON_LITERAL_RE.sub(
+                lambda m: m.group(1) + _JSON_TO_PY_LITERAL[m.group(2)],
+                cand,
+            ),
+        ]
+        for variant in lit_variants:
+            try:
+                parsed_lit = ast.literal_eval(variant)
+                if isinstance(parsed_lit, dict):
+                    normalized = _normalize_parsed_dict(
+                        parsed_lit, fallback_language, _depth=_depth
+                    )
+                    if normalized is not None:
+                        return normalized
+            except (ValueError, SyntaxError, TypeError):
+                continue
+
+    # 3) Regex extraction of ONLY the 'reply' / "reply" value
+    extracted = _extract_reply_regex(cleaned)
+    if extracted:
+        safe_extracted = ensure_safe_customer_reply(extracted, fallback_language)
+        return {
+            "reply": safe_extracted,
+            "intent": "faq",
+            "needs_handover": False,
+            "handover_reason": None,
+            "language": fallback_language,
+        }
+
+    # 4) Hard guardrail: never leak raw dict/JSON to customer
+    safe_reply = ensure_safe_customer_reply(cleaned, fallback_language)
     return {
-        "reply": raw_text.strip(),
+        "reply": safe_reply,
         "intent": "faq",
         "needs_handover": False,
         "handover_reason": None,
@@ -421,6 +517,7 @@ class BotEngine:
             "send_service_menu": flow_resp.send_service_menu,
             "send_exit_button": flow_resp.send_exit_button,
             "interactive_menu": flow_resp.interactive_menu,
+            "reply_buttons": flow_resp.reply_buttons,
         }
 
     async def _node_answer_with_llm(self, state: BotState) -> dict[str, Any]:
@@ -450,11 +547,30 @@ class BotEngine:
 
         try:
             llm = self._get_llm()
-            response = await llm.ainvoke(messages)
-            raw_text = extract_message_text(getattr(response, "content", response))
-            if not raw_text:
-                raise ValueError("LLM returned empty response")
-            parsed = _parse_llm_json(raw_text, fallback_language=lang)
+            response: Any = None
+            structured_fn = getattr(llm, "with_structured_output", None)
+            if callable(structured_fn):
+                try:
+                    structured_llm = structured_fn(StructuredBotReply)
+                    response = await structured_llm.ainvoke(messages)
+                except (NotImplementedError, AttributeError, TypeError):
+                    response = await llm.ainvoke(messages)
+            else:
+                response = await llm.ainvoke(messages)
+
+            if isinstance(response, StructuredBotReply):
+                parsed = _normalize_parsed_dict(response.model_dump(), fallback_language=lang)
+                if parsed is None:
+                    raise ValueError("Structured LLM reply missing text")
+            elif isinstance(response, dict):
+                parsed = _normalize_parsed_dict(response, fallback_language=lang)
+                if parsed is None:
+                    raise ValueError("Structured LLM dict missing reply")
+            else:
+                raw_text = extract_message_text(getattr(response, "content", response))
+                if not raw_text:
+                    raise ValueError("LLM returned empty response")
+                parsed = _parse_llm_json(raw_text, fallback_language=lang)
         except Exception as exc:
             logger.error(
                 "LLM call failed platform=%s chat_id=%s error=%s",
@@ -535,6 +651,7 @@ class BotEngine:
         chat_id = state["chat_id"]
         lang: LanguageCode = state.get("language", "en")
         reply = scrub_secrets(state.get("reply") or "", self._settings)
+        reply = ensure_safe_customer_reply(reply, lang)
 
         # Guarantee first automated reply discloses automation (no privacy link).
         is_first_reply = False
@@ -587,6 +704,7 @@ class BotEngine:
             "send_service_menu": bool(state.get("send_service_menu", False)),
             "send_exit_button": bool(state.get("send_exit_button", False)),
             "interactive_menu": state.get("interactive_menu"),
+            "reply_buttons": state.get("reply_buttons"),
         }
 
     async def respond(
@@ -618,4 +736,5 @@ class BotEngine:
             send_service_menu=bool(final_state.get("send_service_menu", False)),
             send_exit_button=bool(final_state.get("send_exit_button", False)),
             interactive_menu=final_state.get("interactive_menu"),
+            reply_buttons=final_state.get("reply_buttons"),
         )
