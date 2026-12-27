@@ -1424,3 +1424,82 @@ async def test_period_buttons_hide_empty_windows_and_support_back() -> None:
     assert "slot_14:00" not in d_ids
     assert "slot_14:30" not in d_ids
     assert "slot_16:30" not in d_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decline_text,expected_lang_snippet",
+    [
+        ("No", "no problem!"),
+        ("Not now", "no problem!"),
+        ("Nope", "no problem!"),
+        ("No thanks", "no problem!"),
+        ("nahi", "koi baat nahi!"),
+        ("abhi nahi", "koi baat nahi!"),
+    ],
+)
+async def test_decline_sends_friendly_closing_without_welcome_or_fallback(
+    decline_text: str,
+    expected_lang_snippet: str,
+) -> None:
+    import httpx
+    from app.handlers import handle_event
+    from app.webhooks import IncomingEvent
+
+    class _FailIfCalledLLM:
+        async def ainvoke(self, messages: list[Any]) -> Any:
+            raise AssertionError("Decline should not fall through to LLM fallback")
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal)
+    settings = _make_settings(whatsapp_access_token="wa-tok", whatsapp_phone_number_id="123")
+    engine = BotEngine(
+        settings=settings,
+        llm=_FailIfCalledLLM(),
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, tzinfo=IST),
+    )
+
+    # Case 1: declining when awaiting_booking_confirmation is active
+    engine.state_store.set_pending_booking(
+        "whatsapp", "dec_u1", {"action": "awaiting_booking_confirmation"}
+    )
+    res1 = await engine.respond("whatsapp", "dec_u1", decline_text)
+    assert res1.intent == "decline"
+    assert res1.send_welcome_after is False
+    assert res1.send_service_menu is False
+    assert res1.is_sales_lead is False
+    assert expected_lang_snippet in res1.reply.lower()
+    assert "welcome" not in res1.reply.lower()
+    assert "i can only help" not in res1.reply.lower()
+    assert engine.state_store.get_pending_booking("whatsapp", "dec_u1") is None
+
+    # Case 2: declining with NO pending state (e.g., after "Would you like help with any more services?")
+    recorded: list[dict[str, Any]] = []
+
+    async def mock_wa(request: httpx.Request) -> httpx.Response:
+        recorded.append(json.loads(request.content))
+        return httpx.Response(200, json={"messages": [{"id": f"out.{len(recorded)}"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_wa)) as client:
+        await handle_event(
+            IncomingEvent(
+                platform="whatsapp",
+                message_id=f"m_dec_{decline_text}",
+                chat_id="dec_u2",
+                sender_id="dec_u2",
+                recipient_id="123",
+                timestamp="1",
+                message_type="text",
+                text=decline_text,
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+        )
+    assert len(recorded) == 1  # ONLY the polite closing text; NO All Services / greeting / fallback
+    body = recorded[0]["text"]["body"].lower()
+    assert expected_lang_snippet in body
+    assert "hello" not in body
+    assert "welcome" not in body
+    assert "i can only help" not in body

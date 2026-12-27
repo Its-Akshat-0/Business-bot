@@ -205,7 +205,7 @@ async def handle_event(
         reply_buttons = result.reply_buttons
         send_welcome_menu = (
             result.is_first_reply
-            and result.intent != "abuse"
+            and result.intent not in ("abuse", "decline")
             and not send_service_menu
             and not send_welcome_after
             and not send_exit_button

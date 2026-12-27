@@ -52,9 +52,30 @@ _YES_RE = re.compile(
     re.IGNORECASE,
 )
 _NO_RE = re.compile(
-    r"^\s*(?:no|n|nope|nah|don'?t|do\s+not|keep|nahi|nhi|nahin|mat\s+karo|rehne\s*do)\s*[.!]?\s*$",
+    r"^\s*(?:no|n|nope|nah|no\s+thanks|no\s+thank\s+you|not\s+now|maybe\s+later|"
+    r"nothing\s+else|that'?s\s+all|i'?m\s+good|all\s+good|don'?t|do\s+not|keep|"
+    r"nahi|nhi|nahin|abhi\s+nahi|abhi\s+nhi|nahi\s+shukriya|koi\s+baat\s+nahi|"
+    r"mat\s+karo|rehne\s*do)\s*[.!]?\s*$",
     re.IGNORECASE,
 )
+
+
+def is_decline_message(text: str) -> bool:
+    """Return True when the user politely declines booking or continuing."""
+    return bool(_NO_RE.match(text or ""))
+
+
+def build_decline_reply(lang: LanguageCode) -> str:
+    """Short polite closing reply matching English or Hinglish."""
+    if lang == "hinglish":
+        return (
+            "Koi baat nahi! Jab bhi aapko consultation book karni ho ya koi aur service "
+            "explore karni ho, bas yahan message kar dijiyega. Have a great day!"
+        )
+    return (
+        "No problem! Whenever you need to book a consultation or explore any of our "
+        "other services, just message us here. Have a great day!"
+    )
 
 _VIEW_RE = re.compile(
     r"\b(?:my\s+bookings?|view\s+(?:my\s+)?bookings?|show\s+(?:my\s+)?bookings?|"
@@ -623,14 +644,11 @@ async def handle_booking_turn(
             pending_state = None
         elif _NO_RE.match(user_text):
             return FlowResponse(
-                reply=_msg(
-                    lang,
-                    "No problem! Let me know anytime if you'd like to book a consultation or explore our services.",
-                    "Koi baat nahi! Jab bhi consultation book karni ho ya services dekhni hon, zaroor bataye.",
-                ),
+                reply=build_decline_reply(lang),
                 new_pending_state=None,
-                intent="booking",
+                intent="decline",
                 is_sales_lead=False,
+                send_welcome_after=False,
             )
         else:
             # User asked a different question -> fall back to normal Q&A.

@@ -17,9 +17,11 @@ from langgraph.graph import END, START, StateGraph
 
 from app.booking_flow import (
     WhatsAppConsentCallback,
+    build_decline_reply,
     detect_booking_action,
     handle_booking_turn,
     is_booking_offer_prompt,
+    is_decline_message,
 )
 from app.booking_service import BookingService
 from app.config import Settings
@@ -468,9 +470,6 @@ class BotEngine:
         }
 
     async def _node_booking_flow(self, state: BotState) -> dict[str, Any]:
-        if self._booking_service is None:
-            return {}
-
         platform = state["platform"]
         chat_id = state["chat_id"]
         user_text = state["user_text"]
@@ -480,6 +479,22 @@ class BotEngine:
         interactive_id = state.get("interactive_id")
 
         if pending is None and explicit_action is None and interactive_id != "exit_booking":
+            if is_decline_message(user_text):
+                return {
+                    "reply": build_decline_reply(lang),
+                    "intent": "decline",
+                    "needs_handover": False,
+                    "is_sales_lead": False,
+                    "language": lang,
+                    "send_welcome_after": False,
+                    "send_service_menu": False,
+                    "send_exit_button": False,
+                    "interactive_menu": None,
+                    "reply_buttons": None,
+                }
+            return {}
+
+        if self._booking_service is None:
             return {}
 
         flow_resp = await handle_booking_turn(
@@ -667,7 +682,7 @@ class BotEngine:
             self._persistence is not None
             and is_lead
             and state.get("blocked_reason") is None
-            and intent not in ("booking", "booking_error", "careers", "off_topic", "error")
+            and intent not in ("booking", "booking_error", "careers", "off_topic", "error", "decline")
         ):
             status = "handover" if state.get("needs_handover") else "new"
             await self._persistence.record_sales_lead(
@@ -683,7 +698,7 @@ class BotEngine:
         if (
             self._booking_service is not None
             and state.get("blocked_reason") is None
-            and intent != "booking"
+            and intent not in ("booking", "decline")
             and self._state_store.get_pending_booking(platform, chat_id) is None
             and (is_booking_offer_prompt(reply) or intent in _CONSULTATION_REDIRECT_INTENTS)
         ):
