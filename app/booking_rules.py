@@ -69,6 +69,31 @@ _FIXED_HOLIDAY_RE = re.compile(
     r"(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b",
     re.IGNORECASE,
 )
+BOOKING_ID_RE = re.compile(r"\bLR\s*-\s*([A-Z0-9]{4,10})\b", re.IGNORECASE)
+
+
+def extract_booking_id(text: str | None) -> str | None:
+    """Extract and normalize a Booking ID ('LR-XXXXXX') from free text.
+
+    Matches case-insensitively and allows optional spaces around the hyphen:
+    e.g. 'LR-B7B8AD', 'lr-b7b8ad', 'LR- B7B8AD', 'LR - B7B8AD', 'lr -b7b8ad'.
+    """
+    if not text:
+        return None
+    match = BOOKING_ID_RE.search(text)
+    if not match:
+        return None
+    return f"LR-{match.group(1).upper()}"
+
+
+def normalize_booking_id(raw: str | None) -> str:
+    """Normalize a Booking ID string (strip spaces, uppercase) to 'LR-XXXXXX'."""
+    if not raw:
+        return ""
+    extracted = extract_booking_id(raw)
+    if extracted is not None:
+        return extracted
+    return re.sub(r"\s+", "", raw).upper()
 
 
 class BookingRulesError(RuntimeError):

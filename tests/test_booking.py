@@ -755,3 +755,88 @@ async def test_welcome_menu_resent_after_booking_confirmed_and_cancelled() -> No
         assert "cancelled" in recorded[0]["text"]["body"].lower()
         assert recorded[1]["type"] == "interactive"
         assert recorded[1]["interactive"]["action"]["button"] == "All Services"
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("LR-B7B8AD", "LR-B7B8AD"),
+        ("lr-b7b8ad", "LR-B7B8AD"),
+        ("LR- B7B8AD", "LR-B7B8AD"),
+        ("LR - B7B8AD", "LR-B7B8AD"),
+        ("lr -b7b8ad", "LR-B7B8AD"),
+        ("Please cancel LR - B7B8AD asap", "LR-B7B8AD"),
+        ("no booking id here", None),
+    ],
+)
+def test_extract_booking_id_handles_spaces_and_case(raw: str, expected: str | None) -> None:
+    from app.booking_rules import extract_booking_id
+
+    assert extract_booking_id(raw) == expected
+
+
+@pytest.mark.asyncio
+async def test_bare_spaced_and_lowercase_ids_in_cancel_reschedule_and_status() -> None:
+    from app.booking_flow import detect_booking_action
+
+    assert detect_booking_action("cancel LR- B7B8AD") == "cancel"
+    assert detect_booking_action("cancel lr - b7b8ad") == "cancel"
+    assert detect_booking_action("reschedule LR - B7B8AD") == "reschedule"
+    assert detect_booking_action("check status of lr- b7b8ad") == "view"
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal)
+    r1 = await svc.create_booking(
+        "whatsapp", "u_multi", "Website Development", date(2026, 12, 28), time(11, 0), "Aarav", "9876543210"
+    )
+    r2 = await svc.create_booking(
+        "whatsapp", "u_multi", "Video Editing", date(2026, 12, 28), time(14, 0), "Aarav", "9876543210"
+    )
+    assert r1.booking and r2.booking
+    bid1 = r1.booking.booking_id  # e.g. LR-XXXXXX
+    bid2 = r2.booking.booking_id
+    spaced_bid1 = bid1.replace("LR-", "lr - ")
+    spaced_bid2 = bid2.replace("LR-", "LR- ")
+
+    # Lookup normalizes spaces and lowercase
+    found = await svc.find_customer_booking_by_id("whatsapp", "u_multi", spaced_bid1)
+    assert found is not None and found.booking_id == bid1
+
+    engine = BotEngine(
+        settings=_make_settings(whatsapp_access_token="wa-tok", whatsapp_phone_number_id="123"),
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+    )
+
+    # Status check with spaced/lowercase ID
+    status_resp = await engine.respond("whatsapp", "u_multi", f"status of {spaced_bid1}")
+    assert bid1 in status_resp.reply
+    assert bid2 not in status_resp.reply
+
+    # Reschedule with 2 bookings -> asks Booking ID (with Exit button) -> bare spaced ID accepted!
+    rs_start = await engine.respond("whatsapp", "u_multi", "reschedule my booking")
+    assert rs_start.send_exit_button is True
+    assert "which booking id" in rs_start.reply.lower()
+    rs_id = await engine.respond("whatsapp", "u_multi", spaced_bid1)
+    assert bid1 in rs_id.reply
+    assert "date" in rs_id.reply.lower()
+    assert rs_id.send_exit_button is True
+    rs_date = await engine.respond("whatsapp", "u_multi", "29 Dec 2026")
+    assert "time" in rs_date.reply.lower()
+    assert rs_date.send_exit_button is True
+    rs_done = await engine.respond("whatsapp", "u_multi", "3:00 PM")
+    assert "rescheduled" in rs_done.reply.lower()
+    assert rs_done.send_welcome_after is True
+
+    # Cancel with 2 bookings -> asks Booking ID (with Exit button) -> bare spaced ID accepted!
+    c_start = await engine.respond("whatsapp", "u_multi", "cancel my booking")
+    assert c_start.send_exit_button is True
+    assert "which booking id" in c_start.reply.lower()
+    c_id = await engine.respond("whatsapp", "u_multi", spaced_bid2)
+    assert bid2 in c_id.reply
+    assert "yes" in c_id.reply.lower()
+    c_done = await engine.respond("whatsapp", "u_multi", "Yes")
+    assert "cancelled" in c_done.reply.lower()
+    assert c_done.send_welcome_after is True
+    remaining = await svc.list_customer_bookings("whatsapp", "u_multi")
+    assert [b.booking_id for b in remaining] == [bid1]

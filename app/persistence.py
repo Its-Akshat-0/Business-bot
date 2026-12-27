@@ -15,6 +15,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.booking_rules import normalize_booking_id
 from app.booking_service import BookingRecord, format_slot
 from app.db import Database
 from app.guardrails import is_careers_query
@@ -280,11 +281,12 @@ class PersistenceService:
 
     def set_whatsapp_consent(self, booking_id: str, consent: bool) -> bool:
         """Persist explicit WhatsApp notification consent for an Instagram booking."""
+        normalized_id = normalize_booking_id(booking_id)
         try:
             with self._db.session() as sess:
                 rec = sess.execute(
                     select(BookingDbRecord).where(
-                        BookingDbRecord.booking_id == booking_id
+                        BookingDbRecord.booking_id == normalized_id
                     )
                 ).scalar_one_or_none()
                 if rec is None:
@@ -305,6 +307,9 @@ class PersistenceService:
         """Return active (confirmed/rescheduled) booking intervals overlapping window."""
         w_start_utc = window_start.astimezone(timezone.utc)
         w_end_utc = window_end.astimezone(timezone.utc)
+        normalized_exclude = (
+            normalize_booking_id(exclude_booking_id) if exclude_booking_id else None
+        )
         intervals: list[tuple[datetime, datetime]] = []
         try:
             with self._db.session() as sess:
@@ -314,7 +319,7 @@ class PersistenceService:
                     )
                 ).scalars().all()
                 for row in rows:
-                    if exclude_booking_id and row.booking_id == exclude_booking_id:
+                    if normalized_exclude and normalize_booking_id(row.booking_id) == normalized_exclude:
                         continue
                     s_dt = row.start_dt
                     e_dt = row.end_dt

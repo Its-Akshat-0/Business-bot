@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from app.booking_rules import (
     BookingRulesError,
+    extract_booking_id,
     parse_date_input,
     parse_time_input,
     validate_phone,
@@ -37,7 +38,6 @@ logger = logging.getLogger(__name__)
 BookingAction = Literal["book", "view", "reschedule", "cancel", "wa_consent"]
 WhatsAppConsentCallback = Callable[[str, bool], Awaitable[None]]
 
-_BOOKING_ID_RE = re.compile(r"\b(LR-[A-Z0-9]{4,10})\b", re.IGNORECASE)
 _EXIT_FLOW_RE = re.compile(
     r"^\s*(?:exit|stop|quit|abort|never\s*mind|nevermind|chhodo|rehne\s*do|"
     r"cancel(?:\s+(?:this|the|my|an))?(?:\s+ongoing)?(?:\s+(?:booking|process|flow|appointment))?|"
@@ -56,7 +56,8 @@ _NO_RE = re.compile(
 
 _VIEW_RE = re.compile(
     r"\b(?:my\s+bookings?|view\s+(?:my\s+)?bookings?|show\s+(?:my\s+)?bookings?|"
-    r"check\s+(?:my\s+)?bookings?|upcoming\s+bookings?|my\s+appointments?|"
+    r"check\s+(?:my\s+)?bookings?|booking\s+status|status\s+of\s+(?:my\s+)?booking|"
+    r"upcoming\s+bookings?|my\s+appointments?|"
     r"meri\s+booking|mere\s+bookings?|booking\s+dikhao|appointment\s+dikhao)\b",
     re.IGNORECASE,
 )
@@ -68,7 +69,7 @@ _RESCHEDULE_RE = re.compile(
 )
 _CANCEL_RE = re.compile(
     r"\b(?:cancel\s+(?:my\s+)?(?:booking|appointment|slot|call|meeting)|"
-    r"cancel\s+LR-[A-Z0-9]+|booking\s+cancel|appointment\s+cancel)\b",
+    r"booking\s+cancel|appointment\s+cancel)\b",
     re.IGNORECASE,
 )
 _BOOK_RE = re.compile(
@@ -136,22 +137,20 @@ def detect_booking_action(text: str) -> BookingAction | None:
     """Deterministically detect explicit book/view/reschedule/cancel intents.
 
     Check mutating intents before 'view' so phrases like 'reschedule my booking'
-    or 'cancel my booking' aren't shadowed by 'my booking'.
+    or 'cancel my booking' aren't shadowed by 'my booking'. Uses the shared
+    extract_booking_id helper so IDs with spaces/lowercase match reliably.
     """
-    if _RESCHEDULE_RE.search(text):
+    has_booking_id = extract_booking_id(text) is not None
+    lower = text.lower()
+    if _RESCHEDULE_RE.search(text) or (has_booking_id and "reschedule" in lower):
         return "reschedule"
-    if _CANCEL_RE.search(text):
+    if _CANCEL_RE.search(text) or (has_booking_id and "cancel" in lower):
         return "cancel"
     if _BOOK_RE.search(text):
         return "book"
-    if _VIEW_RE.search(text):
+    if _VIEW_RE.search(text) or (has_booking_id and any(w in lower for w in ("status", "check", "view", "show"))):
         return "view"
     return None
-
-
-def _extract_booking_id(text: str) -> str | None:
-    m = _BOOKING_ID_RE.search(text)
-    return m.group(1).upper() if m else None
 
 
 def _extract_service(text: str, allow_number: bool = False) -> str | None:
@@ -321,6 +320,28 @@ async def handle_booking_turn(
 
     try:
         if action == "view":
+            requested_id = extract_booking_id(user_text)
+            if requested_id is not None:
+                found = await booking_service.find_customer_booking_by_id(
+                    platform, chat_id, requested_id
+                )
+                if found is None:
+                    return FlowResponse(
+                        reply=_msg(
+                            lang,
+                            f"I couldn't find an upcoming booking with ID {requested_id} for your chat.",
+                            f"Mujhe aapki chat ke liye ID {requested_id} ki koi upcoming booking nahi mili.",
+                        ),
+                        new_pending_state=None,
+                        intent="booking",
+                        is_sales_lead=False,
+                    )
+                return FlowResponse(
+                    reply=_format_bookings_list([found], rules.timezone, lang),
+                    new_pending_state=None,
+                    intent="booking",
+                    is_sales_lead=False,
+                )
             bookings = await booking_service.list_customer_bookings(platform, chat_id)
             if not bookings:
                 return FlowResponse(
@@ -656,9 +677,21 @@ async def _handle_reschedule_step(
     state: dict[str, Any] = dict(pending_state) if pending_state else {"action": "reschedule"}
     expecting = state.get("expecting")
 
-    inline_id = _extract_booking_id(user_text)
+    inline_id = extract_booking_id(user_text)
     if inline_id:
         state["booking_id"] = inline_id
+    elif expecting == "booking_id" and not state.get("booking_id"):
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                "Please share a valid Booking ID (e.g., LR-B7B8AD).",
+                "Please ek valid Booking ID bataye (jaise LR-B7B8AD).",
+            ),
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=False,
+            send_exit_button=(platform == "whatsapp"),
+        )
 
     if expecting == "date" or not state.get("date"):
         parsed_date = parse_date_input(user_text, today)
@@ -672,6 +705,7 @@ async def _handle_reschedule_step(
                     + _msg(lang, "Which date works instead?", "Kaunsi date theek rahegi?"),
                     new_pending_state=state,
                     intent="booking",
+                    send_exit_button=(platform == "whatsapp"),
                 )
             state["date"] = parsed_date.isoformat()
 
@@ -710,6 +744,7 @@ async def _handle_reschedule_step(
                 new_pending_state=state,
                 intent="booking",
                 is_sales_lead=False,
+                send_exit_button=(platform == "whatsapp"),
             )
 
     if not state.get("date"):
@@ -793,6 +828,7 @@ async def _handle_reschedule_step(
                 new_pending_state=state,
                 intent="booking",
                 is_sales_lead=False,
+                send_exit_button=(platform == "whatsapp"),
             )
         state.pop("time", None)
         state["expecting"] = "time"
@@ -803,6 +839,7 @@ async def _handle_reschedule_step(
             new_pending_state=state,
             intent="booking",
             is_sales_lead=False,
+            send_exit_button=(platform == "whatsapp"),
         )
 
     rec = outcome.booking
@@ -821,6 +858,7 @@ async def _handle_reschedule_step(
         new_pending_state=None,
         intent="booking",
         is_sales_lead=False,
+        send_welcome_after=True,
     )
 
 
@@ -836,9 +874,21 @@ async def _handle_cancel_step(
     state: dict[str, Any] = dict(pending_state) if pending_state else {"action": "cancel"}
     expecting = state.get("expecting")
 
-    inline_id = _extract_booking_id(user_text)
+    inline_id = extract_booking_id(user_text)
     if inline_id:
         state["booking_id"] = inline_id
+    elif expecting == "booking_id" and not state.get("booking_id"):
+        return FlowResponse(
+            reply=_msg(
+                lang,
+                "Please share a valid Booking ID (e.g., LR-B7B8AD).",
+                "Please ek valid Booking ID bataye (jaise LR-B7B8AD).",
+            ),
+            new_pending_state=state,
+            intent="booking",
+            is_sales_lead=False,
+            send_exit_button=(platform == "whatsapp"),
+        )
 
     if expecting == "confirm" and state.get("booking_id"):
         if _NO_RE.match(user_text):
@@ -851,6 +901,7 @@ async def _handle_cancel_step(
                 new_pending_state=None,
                 intent="booking",
                 is_sales_lead=False,
+                send_welcome_after=True,
             )
         if _YES_RE.match(user_text):
             outcome = await booking_service.cancel_booking(
@@ -922,17 +973,18 @@ async def _handle_cancel_step(
         state["expecting"] = "booking_id"
         listing = _format_bookings_list(bookings, rules.timezone, lang)
         return FlowResponse(
-            reply=listing
-            + "\n"
-            + _msg(
-                lang,
-                "Which Booking ID would you like to cancel?",
-                "Kaunsi Booking ID cancel karni hai?",
-            ),
-            new_pending_state=state,
-            intent="booking",
-            is_sales_lead=False,
-        )
+                reply=listing
+                + "\n"
+                + _msg(
+                    lang,
+                    "Which Booking ID would you like to cancel?",
+                    "Kaunsi Booking ID cancel karni hai?",
+                ),
+                new_pending_state=state,
+                intent="booking",
+                is_sales_lead=False,
+                send_exit_button=(platform == "whatsapp"),
+            )
 
     target = await booking_service.find_customer_booking_by_id(
         platform, chat_id, state["booking_id"]

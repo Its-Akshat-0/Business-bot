@@ -24,6 +24,7 @@ from app.booking_rules import (
     check_slot_validity,
     generate_candidate_slots,
     load_booking_rules,
+    normalize_booking_id,
     validate_phone,
 )
 from app.calendar_client import CalendarAPIError, CalendarClientProtocol
@@ -216,9 +217,11 @@ class BookingService:
     async def find_customer_booking_by_id(
         self, platform: str, chat_id: str, booking_id: str
     ) -> BookingRecord | None:
-        normalized = booking_id.strip().upper()
+        normalized = normalize_booking_id(booking_id)
+        if not normalized:
+            return None
         for rec in await self.list_customer_bookings(platform, chat_id):
-            if rec.booking_id.upper() == normalized:
+            if normalize_booking_id(rec.booking_id) == normalized:
                 return rec
         return None
 

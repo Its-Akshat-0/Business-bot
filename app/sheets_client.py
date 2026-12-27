@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
+from app.booking_rules import normalize_booking_id
 from app.config import Settings
 from app.google_auth import GoogleConfigError, load_service_account_credentials
 
@@ -183,9 +184,10 @@ class GoogleSheetsClient:
             .get("values")
             or []
         )
+        normalized_id = normalize_booking_id(booking_id)
         target_row_idx: int | None = None
         for idx, row in enumerate(col_data[1:], start=2):
-            if row and row[0] == booking_id:
+            if row and normalize_booking_id(row[0]) == normalized_id:
                 target_row_idx = idx
                 break
 

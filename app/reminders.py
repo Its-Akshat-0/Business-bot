@@ -23,7 +23,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.booking_rules import validate_phone
+from app.booking_rules import normalize_booking_id, validate_phone
 from app.booking_service import BookingRecord
 from app.config import Settings
 from app.db import Database
@@ -259,9 +259,10 @@ class ReminderService:
         now_utc = self._now_utc()
         is_reminder = reminder_type.startswith("remind_")
 
+        normalized_id = normalize_booking_id(booking_id)
         with self._db.session() as sess:
             rec = sess.execute(
-                select(BookingDbRecord).where(BookingDbRecord.booking_id == booking_id)
+                select(BookingDbRecord).where(BookingDbRecord.booking_id == normalized_id)
             ).scalar_one_or_none()
             if rec is None:
                 return False
