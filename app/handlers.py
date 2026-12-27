@@ -22,6 +22,8 @@ from app.config import Settings
 from app.echo_tracker import OutboundEchoTracker
 from app.graph import BotEngine
 from app.guardrails import (
+    EXIT_BOOKING_ID,
+    EXIT_BUTTON_TITLE,
     WELCOME_CLOSING_TEXT,
     WELCOME_GREETING_BODY,
     WHATSAPP_SERVICE_ROWS,
@@ -33,6 +35,7 @@ from app.messaging import (
     MessagingError,
     send_instagram_text,
     send_whatsapp_interactive_list,
+    send_whatsapp_reply_buttons,
     send_whatsapp_text,
 )
 from app.webhooks import IncomingEvent
@@ -148,22 +151,26 @@ async def handle_event(
     send_welcome_menu = False
     send_welcome_after = False
     send_service_menu = False
+    send_exit_button = False
     if event.text and event.text.strip():
         result = await engine.respond(
             platform=event.platform,
             chat_id=event.chat_id,
             user_text=event.text.strip(),
+            interactive_id=event.interactive_id,
         )
         if not result.should_reply or not result.reply:
             return
         reply_text = result.reply
         send_service_menu = result.send_service_menu
         send_welcome_after = result.send_welcome_after
+        send_exit_button = result.send_exit_button
         send_welcome_menu = (
             result.is_first_reply
             and result.intent != "abuse"
             and not send_service_menu
             and not send_welcome_after
+            and not send_exit_button
         )
         logger.info(
             "Prepared reply platform=%s chat_id=%s intent=%s lead=%s handover=%s lang=%s first=%s",
@@ -194,6 +201,15 @@ async def handle_event(
                     button_text="All Services",
                     section_title="LumiRaptors Services",
                     rows=list(WHATSAPP_SERVICE_TITLES_ONLY),
+                    phone_number_id=event.phone_number_id,
+                )
+            elif send_exit_button:
+                resp_data = await send_whatsapp_reply_buttons(
+                    client=http_client,
+                    settings=settings,
+                    to=event.sender_id,
+                    body_text=reply_text,
+                    buttons=[{"id": EXIT_BOOKING_ID, "title": EXIT_BUTTON_TITLE}],
                     phone_number_id=event.phone_number_id,
                 )
             else:

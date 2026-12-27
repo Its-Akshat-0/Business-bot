@@ -244,6 +244,85 @@ async def send_whatsapp_interactive_list(
         ) from exc
 
 
+async def send_whatsapp_reply_buttons(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    to: str,
+    body_text: str,
+    buttons: list[dict[str, str]],
+    footer_text: str | None = None,
+    phone_number_id: str | None = None,
+) -> dict[str, Any]:
+    """Send a WhatsApp Interactive Reply Button message (1–3 buttons, title <=20 chars)."""
+    token = settings.whatsapp_access_token.strip()
+    target_phone_id = (phone_number_id or settings.whatsapp_phone_number_id).strip()
+    if not token or not target_phone_id:
+        raise MessagingError(
+            "WhatsApp credentials missing (WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID)."
+        )
+
+    url = (
+        f"https://graph.facebook.com/{settings.meta_graph_api_version}"
+        f"/{target_phone_id}/messages"
+    )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    interactive: dict[str, Any] = {
+        "type": "button",
+        "body": {"text": body_text[:1024]},
+        "action": {
+            "buttons": [
+                {
+                    "type": "reply",
+                    "reply": {
+                        "id": btn["id"][:256],
+                        "title": btn["title"][:20],
+                    },
+                }
+                for btn in buttons[:3]
+            ]
+        },
+    }
+    if footer_text:
+        interactive["footer"] = {"text": footer_text[:60]}
+
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "interactive",
+        "interactive": interactive,
+    }
+
+    try:
+        response = await client.post(url, headers=headers, json=payload)
+        response.raise_for_status()
+        data = response.json()
+        logger.info("Sent WhatsApp reply button message successfully to=%s", to)
+        return data
+    except httpx.HTTPStatusError as exc:
+        logger.error(
+            "WhatsApp reply button API error status=%s to=%s body=%s",
+            exc.response.status_code,
+            to,
+            exc.response.text[:300],
+        )
+        raise MessagingError(
+            f"WhatsApp reply button API returned HTTP {exc.response.status_code}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        logger.error(
+            "WhatsApp reply button network error to=%s error=%s",
+            to,
+            type(exc).__name__,
+        )
+        raise MessagingError(
+            f"WhatsApp reply button network error: {type(exc).__name__}"
+        ) from exc
+
+
 async def send_instagram_text(
     client: httpx.AsyncClient,
     settings: Settings,

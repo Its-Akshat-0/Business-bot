@@ -515,12 +515,14 @@ async def test_booking_service_menu_names_only_and_autoselect_date_step() -> Non
         )
         assert len(recorded) == 1
         assert recorded[0]["type"] == "interactive"
+        assert recorded[0]["interactive"]["type"] == "list"
         rows = recorded[0]["interactive"]["action"]["sections"][0]["rows"]
-        assert len(rows) > 0
+        assert len(rows) == 10
         assert all("description" not in r for r in rows)
-        assert '(Type "exit" anytime to cancel this booking.)' in recorded[0]["interactive"]["body"]["text"]
+        assert rows[-1] == {"id": "exit_booking", "title": "Exit Booking"}
+        assert "type \"exit\" anytime" not in recorded[0]["interactive"]["body"]["text"].lower()
 
-        # Step 2: selecting a service from the menu advances straight to asking for the date
+        # Step 2: selecting a service advances straight to asking for the date with an Exit button
         await handle_event(
             IncomingEvent(
                 platform="whatsapp",
@@ -531,22 +533,104 @@ async def test_booking_service_menu_names_only_and_autoselect_date_step() -> Non
                 timestamp="2",
                 message_type="interactive",
                 text="AI Automation",
+                interactive_id="svc_ai",
             ),
             settings=settings,
             http_client=client,
             bot_engine=engine,
         )
         assert len(recorded) == 2
-        assert "AI Automation" in recorded[1]["text"]["body"]
-        assert "date" in recorded[1]["text"]["body"].lower()
+        assert recorded[1]["type"] == "interactive"
+        assert recorded[1]["interactive"]["type"] == "button"
+        date_body = recorded[1]["interactive"]["body"]["text"]
+        assert "AI Automation" in date_body
+        assert "date" in date_body.lower()
+        assert "type \"exit\" anytime" not in date_body.lower()
+        btns = recorded[1]["interactive"]["action"]["buttons"]
+        assert btns == [{"type": "reply", "reply": {"id": "exit_booking", "title": "Exit"}}]
 
-    # Instagram accepts numbered names-only reply ("7" -> "AI Automation")
+    # Instagram accepts numbered names-only reply ("7" -> "AI Automation") with no repeated exit tip
     ig_start = await engine.respond("instagram", "svc_ig", "book a consultation")
     assert "1. Website Development" in ig_start.reply
     assert "7. AI Automation" in ig_start.reply
+    assert "type \"exit\" anytime" not in ig_start.reply.lower()
     ig_next = await engine.respond("instagram", "svc_ig", "7")
     assert "AI Automation" in ig_next.reply
     assert "date" in ig_next.reply.lower()
+    assert "type \"exit\" anytime" not in ig_next.reply.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply_type", ["button_reply", "list_reply"])
+async def test_exit_booking_interactive_id_clears_state_and_resends_welcome(
+    reply_type: str,
+) -> None:
+    import httpx
+    from app.handlers import handle_event
+    from app.webhooks import IncomingEvent, parse_whatsapp_events
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal)
+    settings = _make_settings(whatsapp_access_token="wa-tok", whatsapp_phone_number_id="123")
+    engine = BotEngine(
+        settings=settings,
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+    )
+
+    await engine.respond("whatsapp", "919876543210", "Book Website Development")
+    await engine.respond("whatsapp", "919876543210", "28 Dec 2026")
+    assert engine.state_store.get_pending_booking("whatsapp", "919876543210") is not None
+
+    webhook_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "metadata": {"phone_number_id": "123"},
+                            "messages": [
+                                {
+                                    "from": "919876543210",
+                                    "id": f"wamid.EXIT_{reply_type}",
+                                    "timestamp": "1766770000",
+                                    "type": "interactive",
+                                    "interactive": {
+                                        "type": reply_type,
+                                        reply_type: {
+                                            "id": "exit_booking",
+                                            "title": "Exit" if reply_type == "button_reply" else "Exit Booking",
+                                        },
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    events = parse_whatsapp_events(webhook_payload)
+    assert len(events) == 1
+    assert events[0].interactive_id == "exit_booking"
+
+    recorded: list[dict[str, Any]] = []
+
+    async def mock_wa(request: httpx.Request) -> httpx.Response:
+        recorded.append(json.loads(request.content))
+        return httpx.Response(200, json={"messages": [{"id": f"out.{len(recorded)}"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_wa)) as client:
+        await handle_event(events[0], settings=settings, http_client=client, bot_engine=engine)
+
+    assert engine.state_store.get_pending_booking("whatsapp", "919876543210") is None
+    assert len(recorded) == 3  # cancel notice + welcome interactive list + closing text
+    assert "cancelled the ongoing booking process" in recorded[0]["text"]["body"].lower()
+    assert recorded[1]["type"] == "interactive"
+    assert recorded[1]["interactive"]["action"]["button"] == "All Services"
 
 
 @pytest.mark.asyncio

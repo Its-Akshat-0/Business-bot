@@ -47,6 +47,7 @@ class BotState(TypedDict, total=False):
     platform: str
     chat_id: str
     user_text: str
+    interactive_id: str | None
     language: LanguageCode
     paused: bool
     should_reply: bool
@@ -63,6 +64,7 @@ class BotState(TypedDict, total=False):
     is_first_reply: bool
     send_welcome_after: bool
     send_service_menu: bool
+    send_exit_button: bool
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,7 @@ class BotResult:
     is_first_reply: bool = False
     send_welcome_after: bool = False
     send_service_menu: bool = False
+    send_exit_button: bool = False
 
 
 _CONSULTATION_REDIRECT_INTENTS = frozenset(
@@ -376,8 +379,9 @@ class BotEngine:
         lang: LanguageCode = state.get("language", "en")
         pending = self._state_store.get_pending_booking(platform, chat_id)
         explicit_action = detect_booking_action(user_text)
+        interactive_id = state.get("interactive_id")
 
-        if pending is None and explicit_action is None:
+        if pending is None and explicit_action is None and interactive_id != "exit_booking":
             return {}
 
         flow_resp = await handle_booking_turn(
@@ -389,6 +393,7 @@ class BotEngine:
             pending_state=pending,
             explicit_action=explicit_action,
             on_whatsapp_consent=self._on_whatsapp_consent,
+            interactive_id=interactive_id,
         )
         if flow_resp is None:
             return {}
@@ -409,6 +414,7 @@ class BotEngine:
             "language": lang,
             "send_welcome_after": flow_resp.send_welcome_after,
             "send_service_menu": flow_resp.send_service_menu,
+            "send_exit_button": flow_resp.send_exit_button,
         }
 
     async def _node_answer_with_llm(self, state: BotState) -> dict[str, Any]:
@@ -573,15 +579,23 @@ class BotEngine:
             "is_first_reply": is_first_reply,
             "send_welcome_after": bool(state.get("send_welcome_after", False)),
             "send_service_menu": bool(state.get("send_service_menu", False)),
+            "send_exit_button": bool(state.get("send_exit_button", False)),
         }
 
-    async def respond(self, platform: str, chat_id: str, user_text: str) -> BotResult:
+    async def respond(
+        self,
+        platform: str,
+        chat_id: str,
+        user_text: str,
+        interactive_id: str | None = None,
+    ) -> BotResult:
         """Run the LangGraph pipeline for one incoming text message."""
         final_state = await self._graph.ainvoke(
             {
                 "platform": platform,
                 "chat_id": chat_id,
                 "user_text": user_text,
+                "interactive_id": interactive_id,
             }
         )
         return BotResult(
@@ -595,4 +609,5 @@ class BotEngine:
             is_first_reply=bool(final_state.get("is_first_reply", False)),
             send_welcome_after=bool(final_state.get("send_welcome_after", False)),
             send_service_menu=bool(final_state.get("send_service_menu", False)),
+            send_exit_button=bool(final_state.get("send_exit_button", False)),
         )

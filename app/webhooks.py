@@ -36,6 +36,7 @@ class IncomingEvent:
     is_echo: bool = False
     is_self: bool = False
     app_id: str | None = None
+    interactive_id: str | None = None
 
 
 def verify_webhook_signature(
@@ -163,6 +164,7 @@ def parse_whatsapp_events(payload: dict[str, Any]) -> list[IncomingEvent]:
 
                 msg_type = str(msg.get("type") or "unknown")
                 text_body: str | None = None
+                interactive_id: str | None = None
                 if msg_type == "text":
                     text_body = (msg.get("text") or {}).get("body")
                 elif msg_type == "button":
@@ -172,10 +174,12 @@ def parse_whatsapp_events(payload: dict[str, Any]) -> list[IncomingEvent]:
                     itype = interactive.get("type")
                     if itype == "button_reply":
                         br = interactive.get("button_reply") or {}
-                        text_body = br.get("title") or br.get("id")
+                        interactive_id = str(br.get("id") or "") or None
+                        text_body = br.get("title") or interactive_id
                     elif itype == "list_reply":
                         lr = interactive.get("list_reply") or {}
-                        text_body = lr.get("title") or lr.get("id")
+                        interactive_id = str(lr.get("id") or "") or None
+                        text_body = lr.get("title") or interactive_id
 
                 events.append(
                     IncomingEvent(
@@ -191,6 +195,7 @@ def parse_whatsapp_events(payload: dict[str, Any]) -> list[IncomingEvent]:
                         phone_number_id=phone_number_id or None,
                         is_echo=False,
                         is_self=False,
+                        interactive_id=interactive_id,
                     )
                 )
 
