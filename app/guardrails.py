@@ -20,6 +20,10 @@ WELCOME_CLOSING_TEXT = (
 FOLLOW_UP_SERVICES_BODY = (
     "Would you like help with any more services? Tap below to explore All Services."
 )
+FOLLOW_UP_SERVICES_CLOSING_TEXT = (
+    "I can help with bookings (scheduling, rescheduling, and cancel), offers, and support! "
+    "How can we assist you with your business today?"
+)
 INSTAGRAM_WELCOME_SERVICES: tuple[str, ...] = (
     "Website Development",
     "Video Editing",
@@ -81,7 +85,11 @@ def build_instagram_followup_services_message() -> str:
     numbered = "\n".join(
         f"{idx}. {name}" for idx, name in enumerate(INSTAGRAM_WELCOME_SERVICES, start=1)
     )
-    return f"Would you like help with any more services?\n{numbered}"
+    return (
+        f"Would you like help with any more services?\n"
+        f"{numbered}\n\n"
+        f"{FOLLOW_UP_SERVICES_CLOSING_TEXT}"
+    )
 
 _HINGLISH_MARKERS = re.compile(
     r"\b("

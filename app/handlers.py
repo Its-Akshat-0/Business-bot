@@ -25,6 +25,7 @@ from app.guardrails import (
     EXIT_BOOKING_ID,
     EXIT_BUTTON_TITLE,
     FOLLOW_UP_SERVICES_BODY,
+    FOLLOW_UP_SERVICES_CLOSING_TEXT,
     WELCOME_CLOSING_TEXT,
     WELCOME_GREETING_BODY,
     WHATSAPP_SERVICE_ROWS,
@@ -131,6 +132,15 @@ async def _send_followup_services_menu(
         )
         if tracker is not None:
             tracker.record("whatsapp", _extract_outbound_message_id("whatsapp", resp_list))
+        resp_closing = await send_whatsapp_text(
+            client=http_client,
+            settings=settings,
+            to=event.sender_id,
+            body=FOLLOW_UP_SERVICES_CLOSING_TEXT,
+            phone_number_id=event.phone_number_id,
+        )
+        if tracker is not None:
+            tracker.record("whatsapp", _extract_outbound_message_id("whatsapp", resp_closing))
     elif event.platform == "instagram":
         resp_ig = await send_instagram_text(
             client=http_client,

@@ -131,18 +131,15 @@ def _make_settings(**overrides: Any) -> Settings:
 def test_load_booking_rules_from_real_hours_md() -> None:
     rules = load_booking_rules()
     assert str(rules.timezone) == "Asia/Kolkata"
-    assert rules.weekly_hours[0] == (time(10, 0), time(19, 0))  # Mon
-    assert rules.weekly_hours[4] == (time(10, 0), time(19, 0))  # Fri
+    assert rules.weekly_hours[0] == (time(10, 0), time(17, 0))  # Mon
+    assert rules.weekly_hours[4] == (time(10, 0), time(17, 0))  # Fri
     assert rules.weekly_hours[5] == (time(11, 0), time(17, 0))  # Sat
     assert rules.weekly_hours[6] is None  # Sun closed
     assert rules.min_notice_minutes == 120
     assert rules.slot_minutes == 30
     assert rules.buffer_minutes == 15
-    assert (1, 26) in rules.fixed_holidays
-    assert (8, 15) in rules.fixed_holidays
-    assert (10, 2) in rules.fixed_holidays
-    assert rules.dated_holidays[date(2027, 3, 23)] == "Holi"
-    assert rules.dated_holidays[date(2027, 10, 29)] == "Diwali"
+    assert rules.fixed_holidays == {}
+    assert rules.dated_holidays == {}
 
 
 def test_missing_rule_in_hours_md_raises(tmp_path: Path) -> None:
@@ -162,10 +159,6 @@ def test_date_and_slot_validation_rules() -> None:
     # Sunday
     ok, reason = check_date_validity(date(2027, 1, 3), rules, now)
     assert not ok and "Sunday" in (reason or "")
-    # Holidays from hours.md
-    assert not check_date_validity(date(2027, 1, 26), rules, now)[0]  # Republic Day
-    assert not check_date_validity(date(2027, 3, 23), rules, now)[0]  # Holi
-    assert not check_date_validity(date(2027, 10, 29), rules, now)[0]  # Diwali
 
     # Notice < 2 hours (9:00 AM -> 10:30 AM is only 1.5h)
     ok, _ = check_slot_validity(datetime(2026, 12, 28, 10, 30, tzinfo=IST), rules, now)
@@ -173,11 +166,11 @@ def test_date_and_slot_validation_rules() -> None:
     # Notice >= 2 hours (11:00 AM ok)
     ok, _ = check_slot_validity(datetime(2026, 12, 28, 11, 0, tzinfo=IST), rules, now)
     assert ok
-    # Extends past closing (Mon 6:45 PM -> 7:15 PM > 7:00 PM)
-    ok, _ = check_slot_validity(datetime(2026, 12, 28, 18, 45, tzinfo=IST), rules, now)
+    # Extends past closing (Mon 4:45 PM -> 5:15 PM > 5:00 PM)
+    ok, _ = check_slot_validity(datetime(2026, 12, 28, 16, 45, tzinfo=IST), rules, now)
     assert not ok
-    # Last valid Mon slot (6:30 PM -> 7:00 PM)
-    ok, _ = check_slot_validity(datetime(2026, 12, 28, 18, 30, tzinfo=IST), rules, now)
+    # Last valid Mon slot (4:30 PM -> 5:00 PM)
+    ok, _ = check_slot_validity(datetime(2026, 12, 28, 16, 30, tzinfo=IST), rules, now)
     assert ok
     # Saturday closing 5:00 PM -> 4:30 PM valid, 4:45 PM invalid
     assert check_slot_validity(datetime(2027, 1, 2, 16, 30, tzinfo=IST), rules, now)[0]
@@ -339,9 +332,9 @@ async def test_multiturn_book_view_reschedule_cancel_flow() -> None:
     r2 = await engine.respond("whatsapp", "cust1", "Website Development")
     assert "date" in r2.reply.lower()
 
-    # Reject Holi holiday mid-flow
-    r_holi = await engine.respond("whatsapp", "cust1", "2027-03-23")
-    assert "holi" in r_holi.reply.lower()
+    # Reject Sunday closed mid-flow
+    r_sun = await engine.respond("whatsapp", "cust1", "2027-01-03")
+    assert "sunday" in r_sun.reply.lower()
 
     r3 = await engine.respond("whatsapp", "cust1", "28 Dec 2026")
     assert "time" in r3.reply.lower()
@@ -644,14 +637,18 @@ async def test_exit_booking_interactive_id_clears_state_and_resends_welcome(
         await handle_event(events[0], settings=settings, http_client=client, bot_engine=engine)
 
     assert engine.state_store.get_pending_booking("whatsapp", "919876543210") is None
-    assert len(recorded) == 2  # cancel notice + follow-up All Services list (no duplicate greeting/fallback)
+    assert len(recorded) == 3  # cancel notice + follow-up All Services list + follow-up closing text
     assert "cancelled the ongoing booking process" in recorded[0]["text"]["body"].lower()
     assert recorded[1]["type"] == "interactive"
     assert recorded[1]["interactive"]["action"]["button"] == "All Services"
     followup_body = recorded[1]["interactive"]["body"]["text"].lower()
     assert "hello" not in followup_body
     assert "welcome" not in followup_body
-    assert "i can only help" not in followup_body
+    assert (
+        recorded[2]["text"]["body"]
+        == "I can help with bookings (scheduling, rescheduling, and cancel), offers, and support! "
+        "How can we assist you with your business today?"
+    )
 
 
 @pytest.mark.asyncio
@@ -700,7 +697,7 @@ async def test_abort_ongoing_booking_at_time_step_resends_welcome_menu(
         )
 
     assert engine.state_store.get_pending_booking("whatsapp", "abort_u") is None
-    assert len(recorded) == 2  # cancel notice + follow-up All Services list (no greeting/fallback)
+    assert len(recorded) == 3  # cancel notice + follow-up All Services list + follow-up closing text
     assert "cancelled the ongoing booking process" in recorded[0]["text"]["body"].lower()
     assert "am/pm" not in recorded[0]["text"]["body"].lower()
     assert recorded[1]["type"] == "interactive"
@@ -708,7 +705,11 @@ async def test_abort_ongoing_booking_at_time_step_resends_welcome_menu(
     followup_body = recorded[1]["interactive"]["body"]["text"].lower()
     assert "hello" not in followup_body
     assert "welcome" not in followup_body
-    assert "i can only help" not in followup_body
+    assert (
+        recorded[2]["text"]["body"]
+        == "I can help with bookings (scheduling, rescheduling, and cancel), offers, and support! "
+        "How can we assist you with your business today?"
+    )
 
 
 @pytest.mark.asyncio
@@ -752,7 +753,7 @@ async def test_welcome_menu_resent_after_booking_confirmed_and_cancelled() -> No
             http_client=client,
             bot_engine=engine,
         )
-        assert len(recorded) == 2
+        assert len(recorded) == 3
         conf_body = recorded[0]["text"]["body"]
         assert "thank you" in conf_body.lower()
         assert "confirmed" in conf_body.lower()
@@ -764,9 +765,13 @@ async def test_welcome_menu_resent_after_booking_confirmed_and_cancelled() -> No
         assert "hi!" not in fu_body
         assert "welcome" not in fu_body
         assert "more services" in fu_body
-        assert "i can only help" not in fu_body
+        assert (
+            recorded[2]["text"]["body"]
+            == "I can help with bookings (scheduling, rescheduling, and cancel), offers, and support! "
+            "How can we assist you with your business today?"
+        )
 
-        # Cancel booking -> ask confirmation -> Yes -> cancelled + follow-up All Services list
+        # Cancel booking -> ask confirmation -> Yes -> cancelled + follow-up All Services list + closing text
         recorded.clear()
         await engine.respond("whatsapp", "w_cust", "cancel my booking")
         await handle_event(
@@ -784,11 +789,16 @@ async def test_welcome_menu_resent_after_booking_confirmed_and_cancelled() -> No
             http_client=client,
             bot_engine=engine,
         )
-        assert len(recorded) == 2
+        assert len(recorded) == 3
         assert "cancelled" in recorded[0]["text"]["body"].lower()
         assert recorded[1]["type"] == "interactive"
         assert recorded[1]["interactive"]["action"]["button"] == "All Services"
         assert "welcome" not in recorded[1]["interactive"]["body"]["text"].lower()
+        assert (
+            recorded[2]["text"]["body"]
+            == "I can help with bookings (scheduling, rescheduling, and cancel), offers, and support! "
+            "How can we assist you with your business today?"
+        )
 
 
 @pytest.mark.parametrize(
@@ -970,7 +980,10 @@ async def test_instagram_exit_quick_reply_parity() -> None:
     assert "1. Website Development" in ig_fu
     assert "more services" in ig_fu.lower()
     assert "welcome" not in ig_fu.lower()
-    assert "i can only help" not in ig_fu.lower()
+    assert (
+        "\n\nI can help with bookings (scheduling, rescheduling, and cancel), offers, and support! "
+        "How can we assist you with your business today?" in ig_fu
+    )
 
 
 @pytest.mark.asyncio

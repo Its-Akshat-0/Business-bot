@@ -74,8 +74,8 @@ def test_offer_expiry_filter_respects_ist_clock() -> None:
     assert "Job Ready Portfolio" in snap_active.context_text
     assert "Rs. 199" in snap_active.context_text
     assert "hours.md" in snap_active.loaded_files
-    assert "2027-03-23" in snap_active.context_text
-    assert "2027-10-29" in snap_active.context_text
+    assert "10:00 AM – 5:00 PM" in snap_active.context_text
+    assert "Sunday:** Closed" in snap_active.context_text
 
     snap_expired = load_knowledge(now=after_expiry)
     assert snap_expired.active_offers_count == 0
