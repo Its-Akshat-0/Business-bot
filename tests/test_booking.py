@@ -474,3 +474,200 @@ async def test_fully_booked_day_apologizes_and_asks_for_another_date() -> None:
     assert pending is not None
     assert "date" not in pending
     assert pending["expecting"] == "date"
+
+
+@pytest.mark.asyncio
+async def test_booking_service_menu_names_only_and_autoselect_date_step() -> None:
+    import httpx
+    from app.handlers import handle_event
+    from app.webhooks import IncomingEvent
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal)
+    settings = _make_settings(whatsapp_access_token="wa-tok", whatsapp_phone_number_id="123")
+    engine = BotEngine(
+        settings=settings,
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+    )
+    recorded: list[dict[str, Any]] = []
+
+    async def mock_wa(request: httpx.Request) -> httpx.Response:
+        recorded.append(json.loads(request.content))
+        return httpx.Response(200, json={"messages": [{"id": f"out.{len(recorded)}"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_wa)) as client:
+        # Step 1: WhatsApp "book a consultation" sends names-only interactive list
+        await handle_event(
+            IncomingEvent(
+                platform="whatsapp",
+                message_id="m_b1",
+                chat_id="svc_wa",
+                sender_id="svc_wa",
+                recipient_id="123",
+                timestamp="1",
+                message_type="text",
+                text="book a consultation",
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+        )
+        assert len(recorded) == 1
+        assert recorded[0]["type"] == "interactive"
+        rows = recorded[0]["interactive"]["action"]["sections"][0]["rows"]
+        assert len(rows) > 0
+        assert all("description" not in r for r in rows)
+        assert '(Type "exit" anytime to cancel this booking.)' in recorded[0]["interactive"]["body"]["text"]
+
+        # Step 2: selecting a service from the menu advances straight to asking for the date
+        await handle_event(
+            IncomingEvent(
+                platform="whatsapp",
+                message_id="m_b2",
+                chat_id="svc_wa",
+                sender_id="svc_wa",
+                recipient_id="123",
+                timestamp="2",
+                message_type="interactive",
+                text="AI Automation",
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+        )
+        assert len(recorded) == 2
+        assert "AI Automation" in recorded[1]["text"]["body"]
+        assert "date" in recorded[1]["text"]["body"].lower()
+
+    # Instagram accepts numbered names-only reply ("7" -> "AI Automation")
+    ig_start = await engine.respond("instagram", "svc_ig", "book a consultation")
+    assert "1. Website Development" in ig_start.reply
+    assert "7. AI Automation" in ig_start.reply
+    ig_next = await engine.respond("instagram", "svc_ig", "7")
+    assert "AI Automation" in ig_next.reply
+    assert "date" in ig_next.reply.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort_text", ["exit", "Cancel this ongoing booking"])
+async def test_abort_ongoing_booking_at_time_step_resends_welcome_menu(
+    abort_text: str,
+) -> None:
+    import httpx
+    from app.handlers import handle_event
+    from app.webhooks import IncomingEvent
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal)
+    settings = _make_settings(whatsapp_access_token="wa-tok", whatsapp_phone_number_id="123")
+    engine = BotEngine(
+        settings=settings,
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+    )
+
+    await engine.respond("whatsapp", "abort_u", "Book Website Development")
+    at_time = await engine.respond("whatsapp", "abort_u", "28 Dec 2026")
+    assert "time" in at_time.reply.lower()
+
+    recorded: list[dict[str, Any]] = []
+
+    async def mock_wa(request: httpx.Request) -> httpx.Response:
+        recorded.append(json.loads(request.content))
+        return httpx.Response(200, json={"messages": [{"id": f"out.{len(recorded)}"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_wa)) as client:
+        await handle_event(
+            IncomingEvent(
+                platform="whatsapp",
+                message_id=f"m_abort_{abort_text}",
+                chat_id="abort_u",
+                sender_id="abort_u",
+                recipient_id="123",
+                timestamp="3",
+                message_type="text",
+                text=abort_text,
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+        )
+
+    assert engine.state_store.get_pending_booking("whatsapp", "abort_u") is None
+    assert len(recorded) == 3  # cancel notice + welcome interactive list + closing text
+    assert "cancelled the ongoing booking process" in recorded[0]["text"]["body"].lower()
+    assert "am/pm" not in recorded[0]["text"]["body"].lower()
+    assert recorded[1]["type"] == "interactive"
+    assert recorded[1]["interactive"]["action"]["button"] == "All Services"
+    assert "I can only help with LumiRaptors services" in recorded[2]["text"]["body"]
+
+
+@pytest.mark.asyncio
+async def test_welcome_menu_resent_after_booking_confirmed_and_cancelled() -> None:
+    import httpx
+    from app.handlers import handle_event
+    from app.webhooks import IncomingEvent
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal)
+    settings = _make_settings(whatsapp_access_token="wa-tok", whatsapp_phone_number_id="123")
+    engine = BotEngine(
+        settings=settings,
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+    )
+
+    recorded: list[dict[str, Any]] = []
+
+    async def mock_wa(request: httpx.Request) -> httpx.Response:
+        recorded.append(json.loads(request.content))
+        return httpx.Response(200, json={"messages": [{"id": f"out.{len(recorded)}"}]})
+
+    await engine.respond("whatsapp", "w_cust", "Book Website Development on 28 Dec 2026 at 11:30 AM")
+    await engine.respond("whatsapp", "w_cust", "Aarav Sharma")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_wa)) as client:
+        # Finish booking (phone step) -> confirm + welcome list + closing text
+        await handle_event(
+            IncomingEvent(
+                platform="whatsapp",
+                message_id="m_fin",
+                chat_id="w_cust",
+                sender_id="w_cust",
+                recipient_id="123",
+                timestamp="1",
+                message_type="text",
+                text="9876543210",
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+        )
+        assert len(recorded) == 3
+        assert "confirmed" in recorded[0]["text"]["body"].lower()
+        assert recorded[1]["type"] == "interactive"
+        assert recorded[1]["interactive"]["action"]["button"] == "All Services"
+
+        # Cancel booking -> ask confirmation -> Yes -> cancelled + welcome list + closing text
+        recorded.clear()
+        await engine.respond("whatsapp", "w_cust", "cancel my booking")
+        await handle_event(
+            IncomingEvent(
+                platform="whatsapp",
+                message_id="m_cyes",
+                chat_id="w_cust",
+                sender_id="w_cust",
+                recipient_id="123",
+                timestamp="2",
+                message_type="text",
+                text="Yes",
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+        )
+        assert len(recorded) == 3
+        assert "cancelled" in recorded[0]["text"]["body"].lower()
+        assert recorded[1]["type"] == "interactive"
+        assert recorded[1]["interactive"]["action"]["button"] == "All Services"

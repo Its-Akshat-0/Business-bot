@@ -26,7 +26,7 @@ from app.booking_service import (
     format_time_short,
 )
 from app.calendar_client import CalendarAPIError
-from app.guardrails import LanguageCode
+from app.guardrails import LanguageCode, build_instagram_service_names_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +35,14 @@ WhatsAppConsentCallback = Callable[[str, bool], Awaitable[None]]
 
 _BOOKING_ID_RE = re.compile(r"\b(LR-[A-Z0-9]{4,10})\b", re.IGNORECASE)
 _EXIT_FLOW_RE = re.compile(
-    r"^\s*(?:exit|stop|never\s*mind|nevermind|quit|chhodo|rehne\s*do|cancel\s+flow)\s*[.!]?\s*$",
+    r"^\s*(?:exit|stop|quit|abort|never\s*mind|nevermind|chhodo|rehne\s*do|"
+    r"cancel(?:\s+(?:this|the|my|an))?(?:\s+ongoing)?(?:\s+(?:booking|process|flow|appointment))?|"
+    r"booking\s+cancel\s+karo)\s*[.!]?\s*$",
     re.IGNORECASE,
 )
+_SERVICE_NUMBER_RE = re.compile(r"^\s*(\d{1,2})\s*[.)]?\s*$")
+_EXIT_TIP_EN = '(Type "exit" anytime to cancel this booking.)'
+_EXIT_TIP_HI = '(Booking cancel karne ke liye kabhi bhi "exit" likhein.)'
 _YES_RE = re.compile(
     r"^\s*(?:yes|y|yeah|yep|confirm|confirmed|ok|okay|haan|han|haan\s+ji|bilkul|kar\s*do|kardo)\s*[.!]?\s*$",
     re.IGNORECASE,
@@ -120,6 +125,8 @@ class FlowResponse:
     needs_handover: bool = False
     is_sales_lead: bool = True
     error_category: str | None = None
+    send_welcome_after: bool = False
+    send_service_menu: bool = False
 
 
 def detect_booking_action(text: str) -> BookingAction | None:
@@ -144,7 +151,13 @@ def _extract_booking_id(text: str) -> str | None:
     return m.group(1).upper() if m else None
 
 
-def _extract_service(text: str) -> str | None:
+def _extract_service(text: str, allow_number: bool = False) -> str | None:
+    if allow_number:
+        num_match = _SERVICE_NUMBER_RE.match(text)
+        if num_match:
+            idx = int(num_match.group(1))
+            if 1 <= idx <= len(_KNOWN_SERVICES):
+                return _KNOWN_SERVICES[idx - 1]
     lower = text.lower()
     for canonical in _KNOWN_SERVICES:
         if canonical.lower() in lower:
@@ -237,12 +250,13 @@ async def handle_booking_turn(
         return FlowResponse(
             reply=_msg(
                 lang,
-                "No problem, I've exited the booking flow. How else can I help you?",
-                "Koi baat nahi, booking process rok diya hai. Main aur kaise madad kar sakta hoon?",
+                "You've cancelled the ongoing booking process.",
+                "Aapne ongoing booking process cancel kar diya hai.",
             ),
             new_pending_state=None,
             intent="booking",
             is_sales_lead=False,
+            send_welcome_after=True,
         )
 
     action: BookingAction | None = (
@@ -266,6 +280,7 @@ async def handle_booking_turn(
                 new_pending_state=None,
                 intent="booking",
                 is_sales_lead=False,
+                send_welcome_after=True,
             )
         if _NO_RE.match(user_text):
             if on_whatsapp_consent is not None and booking_id:
@@ -279,6 +294,7 @@ async def handle_booking_turn(
                 new_pending_state=None,
                 intent="booking",
                 is_sales_lead=False,
+                send_welcome_after=True,
             )
         return FlowResponse(
             reply=_msg(
@@ -364,11 +380,11 @@ async def _handle_book_step(
 
     # Fill fields explicitly answered on the current step or inline in the message.
     if expecting == "service" and not state.get("service"):
-        svc = _extract_service(user_text) or user_text.strip()
+        svc = _extract_service(user_text, allow_number=True) or user_text.strip()
         if len(svc) >= 2:
             state["service"] = svc
     elif not state.get("service"):
-        svc = _extract_service(user_text)
+        svc = _extract_service(user_text, allow_number=False)
         if svc:
             state["service"] = svc
 
@@ -446,16 +462,22 @@ async def _handle_book_step(
             )
 
     # Ask strictly ONE missing question at a time.
+    tip = _msg(lang, _EXIT_TIP_EN, _EXIT_TIP_HI)
     if not state.get("service"):
         state["expecting"] = "service"
-        return FlowResponse(
-            reply=_msg(
+        if platform == "instagram":
+            prompt_text = build_instagram_service_names_prompt(tip)
+        else:
+            prompt_text = _msg(
                 lang,
-                "Happy to help book a consultation! Which service is it for?",
-                "Zaroor, main consultation book karne mein madad kar sakta hoon! Kis service ke liye book karni hai?",
-            ),
+                f"Which service would you like to book? {tip}",
+                f"Kis service ke liye consultation book karni hai? {tip}",
+            )
+        return FlowResponse(
+            reply=prompt_text,
             new_pending_state=state,
             intent="booking",
+            send_service_menu=(platform == "whatsapp"),
         )
 
     if not state.get("date"):
@@ -463,8 +485,8 @@ async def _handle_book_step(
         return FlowResponse(
             reply=_msg(
                 lang,
-                f"Great, {state['service']}. Which date would you prefer? (e.g., 28 Dec 2026)",
-                f"Badhiya, {state['service']}. Kaunsi date prefer karenge? (jaise 28 Dec 2026)",
+                f"Great, {state['service']}. Which date would you prefer? (e.g., 28 Dec 2026) {tip}",
+                f"Badhiya, {state['service']}. Kaunsi date prefer karenge? (jaise 28 Dec 2026) {tip}",
             ),
             new_pending_state=state,
             intent="booking",
@@ -477,7 +499,7 @@ async def _handle_book_step(
             state.pop("date", None)
             state["expecting"] = "date"
             return FlowResponse(
-                reply=_fully_booked_reply(target_d, lang),
+                reply=f"{_fully_booked_reply(target_d, lang)} {tip}",
                 new_pending_state=state,
                 intent="booking",
             )
@@ -486,8 +508,8 @@ async def _handle_book_step(
         return FlowResponse(
             reply=_msg(
                 lang,
-                f"What time works for you on {target_d.strftime('%d %b %Y')}?{hint}",
-                f"{target_d.strftime('%d %b %Y')} ko kaunsa time theek rahega?{hint}",
+                f"What time works for you on {target_d.strftime('%d %b %Y')}?{hint} {tip}",
+                f"{target_d.strftime('%d %b %Y')} ko kaunsa time theek rahega?{hint} {tip}",
             ),
             new_pending_state=state,
             intent="booking",
@@ -498,8 +520,8 @@ async def _handle_book_step(
         return FlowResponse(
             reply=_msg(
                 lang,
-                "May I have your full name?",
-                "Kya aap apna poora naam bata sakte hain?",
+                f"May I have your full name? {tip}",
+                f"Kya aap apna poora naam bata sakte hain? {tip}",
             ),
             new_pending_state=state,
             intent="booking",
@@ -510,8 +532,8 @@ async def _handle_book_step(
         return FlowResponse(
             reply=_msg(
                 lang,
-                "What's the best phone number for this booking?",
-                "Is booking ke liye aapka phone number kya hai?",
+                f"What's the best phone number for this booking? {tip}",
+                f"Is booking ke liye aapka phone number kya hai? {tip}",
             ),
             new_pending_state=state,
             intent="booking",
@@ -600,6 +622,7 @@ async def _handle_book_step(
         new_pending_state=next_pending,
         intent="booking",
         is_sales_lead=True,
+        send_welcome_after=(next_pending is None),
     )
 
 
@@ -834,6 +857,7 @@ async def _handle_cancel_step(
                 new_pending_state=None,
                 intent="booking",
                 is_sales_lead=False,
+                send_welcome_after=True,
             )
         return FlowResponse(
             reply=_msg(

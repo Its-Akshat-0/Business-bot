@@ -61,6 +61,8 @@ class BotState(TypedDict, total=False):
     expired_offers_count: int
     error: str | None
     is_first_reply: bool
+    send_welcome_after: bool
+    send_service_menu: bool
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,8 @@ class BotResult:
     language: LanguageCode
     paused: bool
     is_first_reply: bool = False
+    send_welcome_after: bool = False
+    send_service_menu: bool = False
 
 
 _CONSULTATION_REDIRECT_INTENTS = frozenset(
@@ -403,6 +407,8 @@ class BotEngine:
             "needs_handover": flow_resp.needs_handover,
             "is_sales_lead": flow_resp.is_sales_lead,
             "language": lang,
+            "send_welcome_after": flow_resp.send_welcome_after,
+            "send_service_menu": flow_resp.send_service_menu,
         }
 
     async def _node_answer_with_llm(self, state: BotState) -> dict[str, Any]:
@@ -565,6 +571,8 @@ class BotEngine:
             "should_reply": True,
             "paused": pause_reason == "abuse",
             "is_first_reply": is_first_reply,
+            "send_welcome_after": bool(state.get("send_welcome_after", False)),
+            "send_service_menu": bool(state.get("send_service_menu", False)),
         }
 
     async def respond(self, platform: str, chat_id: str, user_text: str) -> BotResult:
@@ -585,4 +593,6 @@ class BotEngine:
             language=final_state.get("language", "en"),
             paused=bool(final_state.get("paused", False)),
             is_first_reply=bool(final_state.get("is_first_reply", False)),
+            send_welcome_after=bool(final_state.get("send_welcome_after", False)),
+            send_service_menu=bool(final_state.get("send_service_menu", False)),
         )

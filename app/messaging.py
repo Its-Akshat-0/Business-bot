@@ -188,11 +188,18 @@ async def send_whatsapp_interactive_list(
                 {
                     "title": section_title[:24],
                     "rows": [
-                        {
-                            "id": row["id"],
-                            "title": row["title"][:24],
-                            "description": row.get("description", "")[:72],
-                        }
+                        (
+                            {
+                                "id": row["id"],
+                                "title": row["title"][:24],
+                                "description": row["description"][:72],
+                            }
+                            if row.get("description")
+                            else {
+                                "id": row["id"],
+                                "title": row["title"][:24],
+                            }
+                        )
                         for row in rows[:10]
                     ],
                 }

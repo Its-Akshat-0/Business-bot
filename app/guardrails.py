@@ -45,6 +45,22 @@ WHATSAPP_SERVICE_ROWS: tuple[dict[str, str], ...] = (
 )
 
 
+WHATSAPP_SERVICE_TITLES_ONLY: tuple[dict[str, str], ...] = tuple(
+    {"id": row["id"], "title": row["title"]} for row in WHATSAPP_SERVICE_ROWS
+)
+
+
+def build_instagram_service_names_prompt(exit_tip: str) -> str:
+    numbered = "\n".join(
+        f"{idx}. {name}" for idx, name in enumerate(INSTAGRAM_WELCOME_SERVICES, start=1)
+    )
+    return (
+        "Which service would you like to book? Reply with the number or name:\n"
+        f"{numbered}\n\n"
+        f"{exit_tip}"
+    )
+
+
 def build_instagram_welcome_message() -> str:
     numbered = "\n".join(
         f"{idx}. {name}" for idx, name in enumerate(INSTAGRAM_WELCOME_SERVICES, start=1)
