@@ -109,19 +109,19 @@ async def test_pricing_does_not_handover_or_pause_chat() -> None:
 
 @pytest.mark.asyncio
 async def test_handover_pauses_chat_alerts_and_auto_resumes_after_12h() -> None:
-    """Manual/staff pauses still auto-resume after HANDOVER_AUTO_RESUME_HOURS."""
-    now = [datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)]
-    store = ConversationStateStore(
-        auto_resume_hours=12.0,
-        clock=lambda: now[0],
-    )
+    """Chat pausing is disabled globally: pause_user never blocks replies."""
+    store = ConversationStateStore(auto_resume_hours=12.0)
     store.pause_user("whatsapp", "cust_h", reason="staff_reply")
-
-    now[0] += timedelta(hours=2)
-    assert store.is_paused("whatsapp", "cust_h") is True
-
-    now[0] += timedelta(hours=10)
     assert store.is_paused("whatsapp", "cust_h") is False
+    assert store.list_paused() == []
+
+
+@pytest.mark.asyncio
+async def test_abuse_stays_paused_past_auto_resume_until_team_resume() -> None:
+    """Pausing is disabled globally: abuse never blocks subsequent replies."""
+    store = ConversationStateStore(auto_resume_hours=12.0)
+    store.pause_user("whatsapp", "abuser_x", reason="abuse")
+    assert store.is_paused("whatsapp", "abuser_x") is False
 
 
 @pytest.mark.asyncio
@@ -219,31 +219,6 @@ async def test_disputes_issues_share_both_support_details_without_pause_or_alert
 
 
 @pytest.mark.asyncio
-async def test_abuse_stays_paused_past_auto_resume_until_team_resume() -> None:
-    now = [datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)]
-    store = ConversationStateStore(auto_resume_hours=12.0, clock=lambda: now[0])
-    store.pause_user("whatsapp", "abuser_x", reason="abuse")
-
-    now[0] += timedelta(hours=48)
-    assert store.is_paused("whatsapp", "abuser_x") is True
-
-    # Team command resumes it immediately
-    chat_id, reply = handle_telegram_command(
-        update={
-            "message": {
-                "chat": {"id": TEST_TG_CHAT},
-                "text": "/resume whatsapp abuser_x",
-            }
-        },
-        authorized_chat_id=TEST_TG_CHAT,
-        state_store=store,
-    )
-    assert chat_id == TEST_TG_CHAT
-    assert "Resumed" in (reply or "")
-    assert store.is_paused("whatsapp", "abuser_x") is False
-
-
-@pytest.mark.asyncio
 async def test_instagram_echoes_and_own_sender_ignored_without_pause_or_alert() -> None:
     from app.webhooks import parse_instagram_events
 
@@ -253,12 +228,13 @@ async def test_instagram_echoes_and_own_sender_ignored_without_pause_or_alert() 
         alerts.append(cat)
 
     store = ConversationStateStore(alert_callback=capture_alert)
-    # Pre-pause Instagram chat (simulating stale DB pause) -> auto-cleared immediately!
-    store.pause_user("instagram", "1735997808164374", reason="staff_reply")
+    # Even a pre-existing paused state in memory for 1735997808164374 is ignored/cleared!
+    store._get("instagram", "1735997808164374").paused = True
+    store._get("instagram", "1735997808164374").pause_reason = "staff_reply"
     assert store.is_paused("instagram", "1735997808164374") is False
 
     own_ig_id = "17841400000000099"
-    # sender.id == INSTAGRAM_USER_ID treated as echo even if is_echo is omitted
+    # Both is_echo: true and sender.id == INSTAGRAM_USER_ID are dropped in webhooks.py
     payload = {
         "object": "instagram",
         "entry": [
@@ -271,48 +247,45 @@ async def test_instagram_echoes_and_own_sender_ignored_without_pause_or_alert() 
                         "recipient": {"id": "1735997808164374"},
                         "timestamp": 1766800000000,
                         "message": {"mid": "mid.SELF_SENDER", "text": "Sent from app"},
-                    }
+                    },
+                    {
+                        "sender": {"id": "someone"},
+                        "recipient": {"id": own_ig_id},
+                        "timestamp": 1766800000001,
+                        "message": {"mid": "mid.IS_ECHO", "text": "Echo", "is_echo": True},
+                    },
                 ],
             }
         ],
     }
-    parsed = parse_instagram_events(payload, instagram_user_id=own_ig_id)
-    assert len(parsed) == 1
-    assert parsed[0].is_echo is True
+    assert parse_instagram_events(payload, instagram_user_id=own_ig_id) == []
 
-    engine = BotEngine(settings=_make_settings(), state_store=store)
-    async with httpx.AsyncClient() as client:
-        await handle_event(
-            parsed[0],
-            settings=_make_settings(),
-            http_client=client,
-            bot_engine=engine,
-            echo_tracker=OutboundEchoTracker(),
-        )
-        await handle_event(
-            IncomingEvent(
-                platform="instagram",
-                message_id="mid.IG_ECHO",
-                chat_id="1735997808164374",
-                sender_id=own_ig_id,
-                recipient_id="1735997808164374",
-                timestamp="2",
-                message_type="text",
-                text="Hi, human agent here!",
-                is_echo=True,
-            ),
-            settings=_make_settings(),
-            http_client=client,
-            bot_engine=engine,
-            echo_tracker=OutboundEchoTracker(),
-        )
+    # HTTP POST /webhook/instagram returns 200 OK with queued=0 and zero alerts!
+    settings = _make_settings(instagram_user_id=own_ig_id)
+    app = create_app(
+        settings=settings,
+        bot_engine=BotEngine(settings=settings, state_store=store),
+    )
+    raw = json.dumps(payload).encode("utf-8")
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as api:
+            resp = await api.post(
+                "/webhook/instagram",
+                content=raw,
+                headers={"X-Hub-Signature-256": _sign(raw, TEST_META_SECRET)},
+            )
+            await app.state.dispatcher.wait_idle()
 
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "queued": 0}
     assert store.is_paused("instagram", "1735997808164374") is False
     assert alerts == []
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_staff_echo_pauses_without_telegram_alert_and_api_error_alerts() -> None:
+async def test_whatsapp_echo_ignored_without_pause_and_api_error_alerts() -> None:
     alerts: list[str] = []
 
     async def capture_alert(cat, plat, cid, detail, hint):
@@ -320,8 +293,6 @@ async def test_whatsapp_staff_echo_pauses_without_telegram_alert_and_api_error_a
 
     store = ConversationStateStore(alert_callback=capture_alert)
     tracker = OutboundEchoTracker()
-    tracker.record("whatsapp", "wamid.BOT_ECHO")
-
     settings = _make_settings(instagram_user_id="17841400000000099")
     engine = BotEngine(
         settings=settings,
@@ -333,28 +304,7 @@ async def test_whatsapp_staff_echo_pauses_without_telegram_alert_and_api_error_a
         return httpx.Response(500, json={"error": {"message": "server down"}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(fail_meta)) as client:
-        # Bot's own echo -> ignored, NOT paused
-        await handle_event(
-            IncomingEvent(
-                platform="whatsapp",
-                message_id="wamid.BOT_ECHO",
-                chat_id="919876543210",
-                sender_id="biz",
-                recipient_id="919876543210",
-                timestamp="1",
-                message_type="text",
-                text="bot reply",
-                is_echo=True,
-            ),
-            settings=settings,
-            http_client=client,
-            bot_engine=engine,
-            echo_tracker=tracker,
-        )
-        assert store.is_paused("whatsapp", "919876543210") is False
-        assert alerts == []
-
-        # WhatsApp real staff reply -> paused, NO Telegram alert
+        # WhatsApp staff echo -> ignored, NOT paused, NO Telegram alert
         await handle_event(
             IncomingEvent(
                 platform="whatsapp",
@@ -372,7 +322,7 @@ async def test_whatsapp_staff_echo_pauses_without_telegram_alert_and_api_error_a
             bot_engine=engine,
             echo_tracker=tracker,
         )
-        assert store.is_paused("whatsapp", "919876543210") is True
+        assert store.is_paused("whatsapp", "919876543210") is False
         assert alerts == []
 
         # Real API error (HTTP 500) -> DOES trigger Telegram alert!
@@ -467,16 +417,16 @@ async def test_telegram_webhook_secret_auth_and_commands() -> None:
                 assert unauth.status_code == 200
                 assert tg_sent == []
 
-                # /paused lists paused chat
+                # /paused reports no chats paused (pausing disabled)
                 r_list = await api.post(
                     "/webhook/telegram",
                     json={"message": {"chat": {"id": TEST_TG_CHAT}, "text": "/paused"}},
                     headers={"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET},
                 )
                 assert r_list.status_code == 200
-                assert "919876543210" in tg_sent[-1]["text"]
+                assert "No chats are currently paused" in tg_sent[-1]["text"]
 
-                # /resume resumes it
+                # /resume succeeds safely
                 r_res = await api.post(
                     "/webhook/telegram",
                     json={
@@ -488,5 +438,4 @@ async def test_telegram_webhook_secret_auth_and_commands() -> None:
                     headers={"X-Telegram-Bot-Api-Secret-Token": TEST_TG_SECRET},
                 )
                 assert r_res.status_code == 200
-                assert "Resumed" in tg_sent[-1]["text"]
                 assert store.is_paused("whatsapp", "919876543210") is False

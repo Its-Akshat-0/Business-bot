@@ -233,11 +233,21 @@ def parse_instagram_events(
                 bool(own_ig_id) and sender_id == own_ig_id
             )
             is_self = bool(message.get("is_self", False))
+            if is_echo or is_self:
+                logger.info(
+                    "Ignored Instagram echo/self webhook message_id=%s sender_id=%s",
+                    message_id,
+                    sender_id,
+                )
+                continue
+
             app_id_raw = message.get("app_id")
             app_id = str(app_id_raw) if app_id_raw is not None else None
+            quick_reply_payload = (
+                str((message.get("quick_reply") or {}).get("payload") or "") or None
+            )
 
-            # For echo events, the customer chat is the recipient; otherwise the sender.
-            chat_id = recipient_id if (is_echo and recipient_id) else sender_id
+            chat_id = sender_id
 
             text_body = message.get("text")
             if text_body is not None:
@@ -263,9 +273,10 @@ def parse_instagram_events(
                     timestamp=str(item.get("timestamp") or ""),
                     message_type=msg_type,
                     text=str(text_body) if text_body is not None else None,
-                    is_echo=is_echo,
-                    is_self=is_self,
+                    is_echo=False,
+                    is_self=False,
                     app_id=app_id,
+                    interactive_id=quick_reply_payload,
                 )
             )
 

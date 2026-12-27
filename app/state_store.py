@@ -188,15 +188,11 @@ class ConversationStateStore:
         self._persist_to_db(platform, chat_id, session)
 
     def is_paused(self, platform: str, chat_id: str) -> bool:
+        """Chat pausing is disabled: clear any stale paused flag and always return False."""
         session = self._get(platform, chat_id)
-        # Clear any stale staff_reply/handover pause on Instagram so DMs reply immediately.
-        if (
-            platform == "instagram"
-            and session.paused
-            and session.pause_reason != "abuse"
-        ):
+        if session.paused:
             logger.info(
-                "Clearing stale Instagram pause platform=%s chat_id=%s prev_reason=%s",
+                "Clearing stale paused state platform=%s chat_id=%s prev_reason=%s",
                 platform,
                 chat_id,
                 session.pause_reason,
@@ -205,18 +201,15 @@ class ConversationStateStore:
             session.pause_reason = None
             session.paused_at = None
             self._persist_to_db(platform, chat_id, session)
-            return False
-        self._maybe_auto_resume(platform, chat_id, session)
-        return session.paused
+        return False
 
     def pause_user(self, platform: str, chat_id: str, reason: str) -> None:
-        session = self._get(platform, chat_id)
-        session.paused = True
-        session.pause_reason = reason
-        session.paused_at = self._now_utc()
-        self._persist_to_db(platform, chat_id, session)
-        logger.warning(
-            "Paused chat platform=%s chat_id=%s reason=%s", platform, chat_id, reason
+        """No-op: chat pausing is disabled on both WhatsApp and Instagram."""
+        logger.info(
+            "Skipping pause request (pausing disabled) platform=%s chat_id=%s reason=%s",
+            platform,
+            chat_id,
+            reason,
         )
 
     def resume_user(self, platform: str, chat_id: str) -> bool:
@@ -236,36 +229,8 @@ class ConversationStateStore:
         return was_paused
 
     def list_paused(self) -> list[dict[str, Any]]:
-        """List currently paused chats (auto-resuming expired ones first)."""
-        if self._db is not None:
-            from app.models import ChatSessionRecord
-
-            try:
-                with self._db.session() as sess:
-                    rows = sess.execute(
-                        select(ChatSessionRecord).where(ChatSessionRecord.paused.is_(True))
-                    ).scalars().all()
-                    for row in rows:
-                        # Populate cache so auto-resume check applies uniformly.
-                        self._get(row.platform, row.chat_id)
-            except Exception as exc:
-                logger.error("Failed to list paused chats error=%s", type(exc).__name__)
-
-        paused_items: list[dict[str, Any]] = []
-        for (platform, chat_id), session in list(self._sessions.items()):
-            if not self.is_paused(platform, chat_id):
-                continue
-            paused_items.append(
-                {
-                    "platform": platform,
-                    "chat_id": chat_id,
-                    "reason": session.pause_reason or "unknown",
-                    "paused_at": (
-                        session.paused_at.isoformat() if session.paused_at else ""
-                    ),
-                }
-            )
-        return paused_items
+        """Chat pausing is disabled; always returns an empty list."""
+        return []
 
     def get_unanswered_count(self, platform: str, chat_id: str) -> int:
         return self._get(platform, chat_id).unanswered_count

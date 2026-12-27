@@ -329,8 +329,9 @@ async def send_instagram_text(
     recipient_id: str,
     body: str,
     instagram_user_id: str | None = None,
+    quick_replies: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Send a plain text DM via /{INSTAGRAM_USER_ID}/messages."""
+    """Send a plain text DM (with optional Quick Replies) via /{INSTAGRAM_USER_ID}/messages."""
     token = settings.instagram_access_token.strip()
     ig_user_id = (instagram_user_id or settings.instagram_user_id).strip()
     if not token or not ig_user_id:
@@ -344,9 +345,19 @@ async def send_instagram_text(
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
-    payload = {
+    message_obj: dict[str, Any] = {"text": body}
+    if quick_replies:
+        message_obj["quick_replies"] = [
+            {
+                "content_type": "text",
+                "title": qr["title"][:20],
+                "payload": qr["payload"],
+            }
+            for qr in quick_replies[:13]
+        ]
+    payload: dict[str, Any] = {
         "recipient": {"id": recipient_id},
-        "message": {"text": body},
+        "message": message_obj,
     }
 
     try:

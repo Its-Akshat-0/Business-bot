@@ -129,25 +129,13 @@ async def handle_event(
         return
 
     if event.is_echo:
-        if event.platform == "instagram":
-            # Never pause Instagram chats or alert Telegram on Instagram echoes.
-            logger.info(
-                "Ignoring Instagram echo event message_id=%s chat_id=%s",
-                event.message_id,
-                event.chat_id,
-            )
-            return
-
-        if tracker is not None and tracker.is_bot_echo(event.platform, event.message_id):
-            logger.info(
-                "Ignoring bot's own echo platform=%s message_id=%s",
-                event.platform,
-                event.message_id,
-            )
-            return
-
-        # Real staff reply from WhatsApp Business App -> pause chat (no Telegram alert).
-        engine.state_store.pause_user(event.platform, event.chat_id, reason="staff_reply")
+        # Ignore all echoes cleanly on both platforms (no pause, no Telegram alert).
+        logger.info(
+            "Ignoring echo event platform=%s message_id=%s chat_id=%s",
+            event.platform,
+            event.message_id,
+            event.chat_id,
+        )
         return
 
     send_welcome_menu = False
@@ -225,11 +213,17 @@ async def handle_event(
             if tracker is not None:
                 tracker.record("whatsapp", _extract_outbound_message_id("whatsapp", resp_data))
         elif event.platform == "instagram":
+            qr_list = (
+                [{"title": EXIT_BUTTON_TITLE, "payload": EXIT_BOOKING_ID}]
+                if send_exit_button
+                else None
+            )
             resp_data = await send_instagram_text(
                 client=http_client,
                 settings=settings,
                 recipient_id=event.sender_id,
                 body=reply_text,
+                quick_replies=qr_list,
             )
             if tracker is not None:
                 tracker.record("instagram", _extract_outbound_message_id("instagram", resp_data))

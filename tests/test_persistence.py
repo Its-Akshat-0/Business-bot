@@ -210,13 +210,22 @@ def test_persistent_dedup_and_session_state_survive_restart() -> None:
 
     store1 = ConversationStateStore(db=db)
     store1.mark_first_reply_sent("whatsapp", "u_restart")
-    store1.pause_user("whatsapp", "u_restart", reason="abuse")
     store1.set_pending_booking("whatsapp", "u_restart", {"action": "book", "expecting": "date"})
+
+    # Simulate a legacy paused row left in DB -> automatically ignored/cleared on read
+    from app.models import ChatSessionRecord
+    from sqlalchemy import select
+    with db.session() as sess:
+        rec = sess.execute(
+            select(ChatSessionRecord).where(ChatSessionRecord.chat_id == "u_restart")
+        ).scalar_one()
+        rec.paused = True
+        rec.pause_reason = "staff_reply"
 
     # Simulate process restart with fresh ConversationStateStore
     store2 = ConversationStateStore(db=db)
     assert store2.has_sent_first_reply("whatsapp", "u_restart") is True
-    assert store2.is_paused("whatsapp", "u_restart") is True
+    assert store2.is_paused("whatsapp", "u_restart") is False
     assert store2.get_pending_booking("whatsapp", "u_restart") == {
         "action": "book",
         "expecting": "date",

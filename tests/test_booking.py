@@ -840,3 +840,92 @@ async def test_bare_spaced_and_lowercase_ids_in_cancel_reschedule_and_status() -
     assert c_done.send_welcome_after is True
     remaining = await svc.list_customer_bookings("whatsapp", "u_multi")
     assert [b.booking_id for b in remaining] == [bid1]
+
+
+@pytest.mark.asyncio
+async def test_instagram_exit_quick_reply_parity() -> None:
+    import httpx
+    from app.handlers import handle_event
+    from app.webhooks import parse_instagram_events
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal)
+    settings = _make_settings(
+        instagram_access_token="ig-tok",
+        instagram_user_id="17841400000000099",
+    )
+    engine = BotEngine(
+        settings=settings,
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, 0, tzinfo=IST),
+    )
+
+    recorded: list[dict[str, Any]] = []
+
+    async def mock_ig(request: httpx.Request) -> httpx.Response:
+        recorded.append(json.loads(request.content))
+        return httpx.Response(200, json={"message_id": f"mid.out.{len(recorded)}"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_ig)) as client:
+        # Advance to date step on Instagram -> should attach native Exit quick reply
+        await engine.respond("instagram", "ig_qr", "Book Website Development")
+        await handle_event(
+            parse_instagram_events(
+                {
+                    "object": "instagram",
+                    "entry": [
+                        {
+                            "id": "17841400000000099",
+                            "messaging": [
+                                {
+                                    "sender": {"id": "ig_qr"},
+                                    "recipient": {"id": "17841400000000099"},
+                                    "timestamp": "1",
+                                    "message": {"mid": "m_ig_d", "text": "28 Dec 2026"},
+                                }
+                            ],
+                        }
+                    ],
+                },
+                instagram_user_id="17841400000000099",
+            )[0],
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+        )
+        assert len(recorded) == 1
+        assert recorded[0]["message"]["quick_replies"] == [
+            {"content_type": "text", "title": "Exit", "payload": "exit_booking"}
+        ]
+
+        # Tapping Exit quick reply clears booking state and re-sends welcome menu
+        qr_event = parse_instagram_events(
+            {
+                "object": "instagram",
+                "entry": [
+                    {
+                        "id": "17841400000000099",
+                        "messaging": [
+                            {
+                                "sender": {"id": "ig_qr"},
+                                "recipient": {"id": "17841400000000099"},
+                                "timestamp": "2",
+                                "message": {
+                                    "mid": "m_ig_exit",
+                                    "text": "Exit",
+                                    "quick_reply": {"payload": "exit_booking"},
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+            instagram_user_id="17841400000000099",
+        )[0]
+        assert qr_event.interactive_id == "exit_booking"
+        await handle_event(qr_event, settings=settings, http_client=client, bot_engine=engine)
+
+    assert engine.state_store.get_pending_booking("instagram", "ig_qr") is None
+    assert len(recorded) == 3  # cancel notice + Instagram welcome numbered list
+    assert "cancelled the ongoing booking process" in recorded[1]["message"]["text"].lower()
+    assert "1. Website Development" in recorded[2]["message"]["text"]

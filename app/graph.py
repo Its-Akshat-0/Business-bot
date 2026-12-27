@@ -556,26 +556,14 @@ class BotEngine:
                 source_status=status,
             )
 
-        # Separate safety/ops rules: abuse calm-reply+pause+alert.
-        # Human requests, complaints, pricing, and unknown questions NEVER pause or alert.
-        pause_reason = state.get("pause_reason")
-        if pause_reason == "abuse":
-            await self._state_store.emit_alert_async(
-                platform=platform,
-                chat_id=chat_id,
-                category="abuse",
-                detail="Abusive message detected; chat paused until team /resume.",
-                include_resume_hint=True,
-            )
-            self._state_store.pause_user(platform, chat_id, reason="abuse")
-
+        # Never pause chats or alert Telegram for non-error events (abuse gets one calm reply).
         if state.get("blocked_reason") is None:
             self._state_store.append_turn(platform, chat_id, state["user_text"], reply)
 
         return {
             "reply": reply,
             "should_reply": True,
-            "paused": pause_reason == "abuse",
+            "paused": False,
             "is_first_reply": is_first_reply,
             "send_welcome_after": bool(state.get("send_welcome_after", False)),
             "send_service_menu": bool(state.get("send_service_menu", False)),

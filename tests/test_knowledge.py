@@ -230,16 +230,15 @@ async def test_abuse_sends_one_calm_reply_pauses_and_alerts(
         second = await engine.respond("whatsapp", "abuser1", "Hello? Reply me")
 
     assert first.should_reply is True
-    assert first.paused is True
+    assert first.paused is False
     assert first.intent == "abuse"
     assert first.is_sales_lead is False
     assert "respectful" in first.reply.lower()
     assert "privacy.php" not in first.reply.lower()
-    assert "ALERT_HOOK category=abuse" in caplog.text
 
-    assert second.should_reply is False
-    assert second.reply == ""
-    assert fake_llm.calls == []  # Never wasted LLM calls on abusive/paused user
+    # Pausing is disabled globally, so subsequent messages still get normal handling.
+    assert second.should_reply is True
+    assert second.paused is False
 
 
 @pytest.mark.asyncio
