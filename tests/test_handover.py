@@ -244,47 +244,58 @@ async def test_abuse_stays_paused_past_auto_resume_until_team_resume() -> None:
 
 
 @pytest.mark.asyncio
-async def test_staff_echo_pauses_chat_while_bot_echo_is_ignored() -> None:
+async def test_instagram_echoes_and_own_sender_ignored_without_pause_or_alert() -> None:
+    from app.webhooks import parse_instagram_events
+
     alerts: list[str] = []
 
     async def capture_alert(cat, plat, cid, detail, hint):
         alerts.append(cat)
 
     store = ConversationStateStore(alert_callback=capture_alert)
-    tracker = OutboundEchoTracker()
-    tracker.record("instagram", "mid.BOT_ECHO")
+    # Pre-pause Instagram chat (simulating stale DB pause) -> auto-cleared immediately!
+    store.pause_user("instagram", "1735997808164374", reason="staff_reply")
+    assert store.is_paused("instagram", "1735997808164374") is False
+
+    own_ig_id = "17841400000000099"
+    # sender.id == INSTAGRAM_USER_ID treated as echo even if is_echo is omitted
+    payload = {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": own_ig_id,
+                "time": 1766800000000,
+                "messaging": [
+                    {
+                        "sender": {"id": own_ig_id},
+                        "recipient": {"id": "1735997808164374"},
+                        "timestamp": 1766800000000,
+                        "message": {"mid": "mid.SELF_SENDER", "text": "Sent from app"},
+                    }
+                ],
+            }
+        ],
+    }
+    parsed = parse_instagram_events(payload, instagram_user_id=own_ig_id)
+    assert len(parsed) == 1
+    assert parsed[0].is_echo is True
 
     engine = BotEngine(settings=_make_settings(), state_store=store)
     async with httpx.AsyncClient() as client:
-        # Bot's own echo -> ignored, NOT paused
         await handle_event(
-            IncomingEvent(
-                platform="instagram",
-                message_id="mid.BOT_ECHO",
-                chat_id="ig_user_1",
-                sender_id="ig_biz",
-                recipient_id="ig_user_1",
-                timestamp="1",
-                message_type="text",
-                text="bot reply",
-                is_echo=True,
-            ),
+            parsed[0],
             settings=_make_settings(),
             http_client=client,
             bot_engine=engine,
-            echo_tracker=tracker,
+            echo_tracker=OutboundEchoTracker(),
         )
-        assert store.is_paused("instagram", "ig_user_1") is False
-        assert alerts == []
-
-        # Real staff reply echo -> paused + alerted!
         await handle_event(
             IncomingEvent(
                 platform="instagram",
-                message_id="mid.STAFF_REPLY",
-                chat_id="ig_user_1",
-                sender_id="ig_biz",
-                recipient_id="ig_user_1",
+                message_id="mid.IG_ECHO",
+                chat_id="1735997808164374",
+                sender_id=own_ig_id,
+                recipient_id="1735997808164374",
                 timestamp="2",
                 message_type="text",
                 text="Hi, human agent here!",
@@ -293,10 +304,95 @@ async def test_staff_echo_pauses_chat_while_bot_echo_is_ignored() -> None:
             settings=_make_settings(),
             http_client=client,
             bot_engine=engine,
+            echo_tracker=OutboundEchoTracker(),
+        )
+
+    assert store.is_paused("instagram", "1735997808164374") is False
+    assert alerts == []
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_staff_echo_pauses_without_telegram_alert_and_api_error_alerts() -> None:
+    alerts: list[str] = []
+
+    async def capture_alert(cat, plat, cid, detail, hint):
+        alerts.append(cat)
+
+    store = ConversationStateStore(alert_callback=capture_alert)
+    tracker = OutboundEchoTracker()
+    tracker.record("whatsapp", "wamid.BOT_ECHO")
+
+    settings = _make_settings(instagram_user_id="17841400000000099")
+    engine = BotEngine(
+        settings=settings,
+        state_store=store,
+        llm=_StubLLM("Hello!", intent="faq", needs_handover=False),
+    )
+
+    async def fail_meta(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": {"message": "server down"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_meta)) as client:
+        # Bot's own echo -> ignored, NOT paused
+        await handle_event(
+            IncomingEvent(
+                platform="whatsapp",
+                message_id="wamid.BOT_ECHO",
+                chat_id="919876543210",
+                sender_id="biz",
+                recipient_id="919876543210",
+                timestamp="1",
+                message_type="text",
+                text="bot reply",
+                is_echo=True,
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
             echo_tracker=tracker,
         )
-        assert store.is_paused("instagram", "ig_user_1") is True
-        assert alerts == ["staff_reply"]
+        assert store.is_paused("whatsapp", "919876543210") is False
+        assert alerts == []
+
+        # WhatsApp real staff reply -> paused, NO Telegram alert
+        await handle_event(
+            IncomingEvent(
+                platform="whatsapp",
+                message_id="wamid.STAFF_REPLY",
+                chat_id="919876543210",
+                sender_id="biz",
+                recipient_id="919876543210",
+                timestamp="2",
+                message_type="text",
+                text="Hi, human agent here!",
+                is_echo=True,
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+            echo_tracker=tracker,
+        )
+        assert store.is_paused("whatsapp", "919876543210") is True
+        assert alerts == []
+
+        # Real API error (HTTP 500) -> DOES trigger Telegram alert!
+        await handle_event(
+            IncomingEvent(
+                platform="instagram",
+                message_id="mid.ERR_TEST",
+                chat_id="ig_err_user",
+                sender_id="ig_err_user",
+                recipient_id="17841400000000099",
+                timestamp="3",
+                message_type="text",
+                text="Hi!",
+            ),
+            settings=settings,
+            http_client=client,
+            bot_engine=engine,
+            echo_tracker=tracker,
+        )
+        assert alerts == ["messaging_error"]
 
 
 def test_parse_whatsapp_smb_message_echoes() -> None:

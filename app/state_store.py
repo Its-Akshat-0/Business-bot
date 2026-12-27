@@ -189,6 +189,23 @@ class ConversationStateStore:
 
     def is_paused(self, platform: str, chat_id: str) -> bool:
         session = self._get(platform, chat_id)
+        # Clear any stale staff_reply/handover pause on Instagram so DMs reply immediately.
+        if (
+            platform == "instagram"
+            and session.paused
+            and session.pause_reason != "abuse"
+        ):
+            logger.info(
+                "Clearing stale Instagram pause platform=%s chat_id=%s prev_reason=%s",
+                platform,
+                chat_id,
+                session.pause_reason,
+            )
+            session.paused = False
+            session.pause_reason = None
+            session.paused_at = None
+            self._persist_to_db(platform, chat_id, session)
+            return False
         self._maybe_auto_resume(platform, chat_id, session)
         return session.paused
 
@@ -236,18 +253,18 @@ class ConversationStateStore:
 
         paused_items: list[dict[str, Any]] = []
         for (platform, chat_id), session in list(self._sessions.items()):
-            self._maybe_auto_resume(platform, chat_id, session)
-            if session.paused:
-                paused_items.append(
-                    {
-                        "platform": platform,
-                        "chat_id": chat_id,
-                        "reason": session.pause_reason or "unknown",
-                        "paused_at": (
-                            session.paused_at.isoformat() if session.paused_at else ""
-                        ),
-                    }
-                )
+            if not self.is_paused(platform, chat_id):
+                continue
+            paused_items.append(
+                {
+                    "platform": platform,
+                    "chat_id": chat_id,
+                    "reason": session.pause_reason or "unknown",
+                    "paused_at": (
+                        session.paused_at.isoformat() if session.paused_at else ""
+                    ),
+                }
+            )
         return paused_items
 
     def get_unanswered_count(self, platform: str, chat_id: str) -> int:

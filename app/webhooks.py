@@ -202,15 +202,19 @@ def parse_whatsapp_events(payload: dict[str, Any]) -> list[IncomingEvent]:
     return events
 
 
-def parse_instagram_events(payload: dict[str, Any]) -> list[IncomingEvent]:
+def parse_instagram_events(
+    payload: dict[str, Any],
+    instagram_user_id: str = "",
+) -> list[IncomingEvent]:
     """Extract normalized message events from an Instagram Messaging webhook payload.
 
-    Preserves is_echo and is_self flags so callers can safely ignore echoes now
-    and detect staff replies in Milestone 5.
+    Treats both message.is_echo=True and sender.id == instagram_user_id as echoes
+    so callers ignore them cleanly and return 200 OK without pausing or alerting.
     """
     if payload.get("object") != "instagram":
         return []
 
+    own_ig_id = instagram_user_id.strip()
     events: list[IncomingEvent] = []
     for entry in payload.get("entry") or []:
         for item in entry.get("messaging") or []:
@@ -225,7 +229,9 @@ def parse_instagram_events(payload: dict[str, Any]) -> list[IncomingEvent]:
             if not message_id or not sender_id:
                 continue
 
-            is_echo = bool(message.get("is_echo", False))
+            is_echo = bool(message.get("is_echo", False)) or (
+                bool(own_ig_id) and sender_id == own_ig_id
+            )
             is_self = bool(message.get("is_self", False))
             app_id_raw = message.get("app_id")
             app_id = str(app_id_raw) if app_id_raw is not None else None

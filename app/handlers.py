@@ -129,6 +129,15 @@ async def handle_event(
         return
 
     if event.is_echo:
+        if event.platform == "instagram":
+            # Never pause Instagram chats or alert Telegram on Instagram echoes.
+            logger.info(
+                "Ignoring Instagram echo event message_id=%s chat_id=%s",
+                event.message_id,
+                event.chat_id,
+            )
+            return
+
         if tracker is not None and tracker.is_bot_echo(event.platform, event.message_id):
             logger.info(
                 "Ignoring bot's own echo platform=%s message_id=%s",
@@ -137,15 +146,8 @@ async def handle_event(
             )
             return
 
-        # Real staff reply from WhatsApp Business App or Instagram Inbox -> pause chat.
+        # Real staff reply from WhatsApp Business App -> pause chat (no Telegram alert).
         engine.state_store.pause_user(event.platform, event.chat_id, reason="staff_reply")
-        await engine.state_store.emit_alert_async(
-            platform=event.platform,
-            chat_id=event.chat_id,
-            category="staff_reply",
-            detail="Staff replied directly; bot paused for this chat.",
-            include_resume_hint=True,
-        )
         return
 
     send_welcome_menu = False

@@ -40,6 +40,21 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+_TELEGRAM_ERROR_CATEGORIES = frozenset(
+    {
+        "llm_error",
+        "calendar_error",
+        "booking_rules_error",
+        "sheets_error",
+        "db_error",
+        "messaging_error",
+        "reminder_error",
+        "webhook_error",
+        "unhandled_error",
+    }
+)
+
+
 def create_app(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
@@ -71,6 +86,15 @@ def create_app(
             detail: str,
             include_resume_hint: bool,
         ) -> None:
+            # Telegram is strictly for real errors (never staff_reply or handover alerts).
+            if category not in _TELEGRAM_ERROR_CATEGORIES:
+                logger.info(
+                    "Suppressing non-error Telegram alert category=%s platform=%s chat_id=%s",
+                    category,
+                    platform,
+                    chat_id,
+                )
+                return
             text = format_alert_text(
                 category=category,
                 platform=platform,
@@ -257,7 +281,9 @@ def create_app(
         events = (
             parse_whatsapp_events(payload)
             if platform == "whatsapp"
-            else parse_instagram_events(payload)
+            else parse_instagram_events(
+                payload, instagram_user_id=resolved_settings.instagram_user_id
+            )
         )
 
         dispatcher: ChatDispatcher = request.app.state.dispatcher
