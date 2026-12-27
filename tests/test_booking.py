@@ -437,17 +437,11 @@ async def test_available_slots_exclude_calendar_and_db_bookings() -> None:
 
     await engine.respond("whatsapp", "slot_u1", "Book Website Development")
     resp = await engine.respond("whatsapp", "slot_u1", "28 Dec 2026")
-    # Booked & buffer-blocked times must NEVER appear
-    assert "10:00 AM" not in resp.reply
-    assert "10:30 AM" not in resp.reply
-    assert "11:30 AM" not in resp.reply
-    assert "12:00 PM" not in resp.reply
-    assert "12:30 PM" not in resp.reply
-    # Remaining free slots across the whole day ARE listed (more than old limit of 4!)
-    assert "11:00 AM" in resp.reply
-    assert "1:00 PM" in resp.reply
-    assert "6:30 PM" in resp.reply
-    # WhatsApp interactive time list has <= 10 rows (9 free slots + Exit Booking), no booked slots
+    # Message body must stay short & clean (NO time slots printed in text body)
+    assert resp.reply == "Please select a time slot on Mon, 28 Dec 2026 (IST):"
+    assert "AM" not in resp.reply
+    assert "PM" not in resp.reply
+    # WhatsApp interactive time list holds free slots exclusively (<= 10 rows incl. Exit Booking)
     assert resp.interactive_menu is not None
     assert resp.interactive_menu["button_text"] == "Select Time"
     assert resp.interactive_menu["section_title"] == "Select Time Slot"
@@ -485,9 +479,9 @@ async def test_fully_booked_day_apologizes_and_asks_for_another_date() -> None:
     assert "sorry, all slots for 02 jan 2027 are already booked" in resp.reply.lower()
     assert "choose another date" in resp.reply.lower()
     assert resp.interactive_menu is not None
-    assert resp.interactive_menu["button_text"] == "📅 Select Date"
+    assert resp.interactive_menu["button_text"] == "Select Date"
     d_rows = resp.interactive_menu["rows"]
-    assert len(d_rows) <= 10
+    assert len(d_rows) == 8  # 7 open dates + Exit Booking
     assert d_rows[-1] == {"id": "exit_booking", "title": "Exit Booking"}
     assert "date_2027-01-02" not in {r["id"] for r in d_rows}
     pending = engine.state_store.get_pending_booking("whatsapp", "full_u1")
@@ -562,13 +556,13 @@ async def test_booking_service_menu_names_only_and_autoselect_date_step() -> Non
         assert len(recorded) == 2
         assert recorded[1]["type"] == "interactive"
         assert recorded[1]["interactive"]["type"] == "list"
-        assert recorded[1]["interactive"]["action"]["button"] == "📅 Select Date"
+        assert recorded[1]["interactive"]["action"]["button"] == "Select Date"
         date_body = recorded[1]["interactive"]["body"]["text"]
         assert "AI Automation" in date_body
         assert "date" in date_body.lower()
         assert "type \"exit\" anytime" not in date_body.lower()
         date_rows = recorded[1]["interactive"]["action"]["sections"][0]["rows"]
-        assert len(date_rows) == 10
+        assert len(date_rows) == 8  # 7 open dates + Exit Booking
         assert date_rows[-1] == {"id": "exit_booking", "title": "Exit Booking"}
         assert all(r["id"].startswith("date_") for r in date_rows[:-1])
 
@@ -650,10 +644,14 @@ async def test_exit_booking_interactive_id_clears_state_and_resends_welcome(
         await handle_event(events[0], settings=settings, http_client=client, bot_engine=engine)
 
     assert engine.state_store.get_pending_booking("whatsapp", "919876543210") is None
-    assert len(recorded) == 3  # cancel notice + welcome interactive list + closing text
+    assert len(recorded) == 2  # cancel notice + follow-up All Services list (no duplicate greeting/fallback)
     assert "cancelled the ongoing booking process" in recorded[0]["text"]["body"].lower()
     assert recorded[1]["type"] == "interactive"
     assert recorded[1]["interactive"]["action"]["button"] == "All Services"
+    followup_body = recorded[1]["interactive"]["body"]["text"].lower()
+    assert "hello" not in followup_body
+    assert "welcome" not in followup_body
+    assert "i can only help" not in followup_body
 
 
 @pytest.mark.asyncio
@@ -702,12 +700,15 @@ async def test_abort_ongoing_booking_at_time_step_resends_welcome_menu(
         )
 
     assert engine.state_store.get_pending_booking("whatsapp", "abort_u") is None
-    assert len(recorded) == 3  # cancel notice + welcome interactive list + closing text
+    assert len(recorded) == 2  # cancel notice + follow-up All Services list (no greeting/fallback)
     assert "cancelled the ongoing booking process" in recorded[0]["text"]["body"].lower()
     assert "am/pm" not in recorded[0]["text"]["body"].lower()
     assert recorded[1]["type"] == "interactive"
     assert recorded[1]["interactive"]["action"]["button"] == "All Services"
-    assert "I can only help with LumiRaptors services" in recorded[2]["text"]["body"]
+    followup_body = recorded[1]["interactive"]["body"]["text"].lower()
+    assert "hello" not in followup_body
+    assert "welcome" not in followup_body
+    assert "i can only help" not in followup_body
 
 
 @pytest.mark.asyncio
@@ -735,7 +736,7 @@ async def test_welcome_menu_resent_after_booking_confirmed_and_cancelled() -> No
     await engine.respond("whatsapp", "w_cust", "Aarav Sharma")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(mock_wa)) as client:
-        # Finish booking (phone step) -> confirm + welcome list + closing text
+        # Finish booking (phone step) -> ONE thank-you confirmation + follow-up All Services list
         await handle_event(
             IncomingEvent(
                 platform="whatsapp",
@@ -751,12 +752,21 @@ async def test_welcome_menu_resent_after_booking_confirmed_and_cancelled() -> No
             http_client=client,
             bot_engine=engine,
         )
-        assert len(recorded) == 3
-        assert "confirmed" in recorded[0]["text"]["body"].lower()
+        assert len(recorded) == 2
+        conf_body = recorded[0]["text"]["body"]
+        assert "thank you" in conf_body.lower()
+        assert "confirmed" in conf_body.lower()
+        assert "LR-" in conf_body
         assert recorded[1]["type"] == "interactive"
         assert recorded[1]["interactive"]["action"]["button"] == "All Services"
+        fu_body = recorded[1]["interactive"]["body"]["text"].lower()
+        assert "hello" not in fu_body
+        assert "hi!" not in fu_body
+        assert "welcome" not in fu_body
+        assert "more services" in fu_body
+        assert "i can only help" not in fu_body
 
-        # Cancel booking -> ask confirmation -> Yes -> cancelled + welcome list + closing text
+        # Cancel booking -> ask confirmation -> Yes -> cancelled + follow-up All Services list
         recorded.clear()
         await engine.respond("whatsapp", "w_cust", "cancel my booking")
         await handle_event(
@@ -774,10 +784,11 @@ async def test_welcome_menu_resent_after_booking_confirmed_and_cancelled() -> No
             http_client=client,
             bot_engine=engine,
         )
-        assert len(recorded) == 3
+        assert len(recorded) == 2
         assert "cancelled" in recorded[0]["text"]["body"].lower()
         assert recorded[1]["type"] == "interactive"
         assert recorded[1]["interactive"]["action"]["button"] == "All Services"
+        assert "welcome" not in recorded[1]["interactive"]["body"]["text"].lower()
 
 
 @pytest.mark.parametrize(
@@ -844,7 +855,7 @@ async def test_bare_spaced_and_lowercase_ids_in_cancel_reschedule_and_status() -
     assert bid1 in rs_id.reply
     assert "date" in rs_id.reply.lower()
     assert rs_id.interactive_menu is not None
-    assert rs_id.interactive_menu["button_text"] == "📅 Select Date"
+    assert rs_id.interactive_menu["button_text"] == "Select Date"
     assert rs_id.interactive_menu["rows"][-1] == {"id": "exit_booking", "title": "Exit Booking"}
     rs_date = await engine.respond("whatsapp", "u_multi", "29 Dec 2026")
     assert "time" in rs_date.reply.lower()
@@ -953,9 +964,13 @@ async def test_instagram_exit_quick_reply_parity() -> None:
         await handle_event(qr_event, settings=settings, http_client=client, bot_engine=engine)
 
     assert engine.state_store.get_pending_booking("instagram", "ig_qr") is None
-    assert len(recorded) == 3  # cancel notice + Instagram welcome numbered list
+    assert len(recorded) == 3  # time prompt + cancel notice + follow-up numbered list
     assert "cancelled the ongoing booking process" in recorded[1]["message"]["text"].lower()
-    assert "1. Website Development" in recorded[2]["message"]["text"]
+    ig_fu = recorded[2]["message"]["text"]
+    assert "1. Website Development" in ig_fu
+    assert "more services" in ig_fu.lower()
+    assert "welcome" not in ig_fu.lower()
+    assert "i can only help" not in ig_fu.lower()
 
 
 @pytest.mark.asyncio
@@ -1105,19 +1120,27 @@ async def test_whatsapp_interactive_date_and_time_list_selection_flow() -> None:
         assert len(recorded) == 1
         assert recorded[0]["type"] == "interactive"
         assert recorded[0]["interactive"]["type"] == "list"
-        assert recorded[0]["interactive"]["action"]["button"] == "📅 Select Date"
+        assert recorded[0]["interactive"]["action"]["button"] == "Select Date"
         date_sec = recorded[0]["interactive"]["action"]["sections"][0]
         assert date_sec["title"] == "Available Dates"
         d_rows = date_sec["rows"]
-        assert len(d_rows) == 10  # 9 dates + Exit Booking
+        assert len(d_rows) == 8  # 7 open dates (dynamically rolled over) + Exit Booking
         assert d_rows[-1] == {"id": "exit_booking", "title": "Exit Booking"}
         d_ids = [r["id"] for r in d_rows[:-1]]
         assert "date_2026-12-27" not in d_ids  # Sunday closed
         assert "date_2026-12-28" not in d_ids  # Fully booked
-        assert d_ids[0] == "date_2026-12-29"
+        assert d_ids == [
+            "date_2026-12-29",
+            "date_2026-12-30",
+            "date_2026-12-31",
+            "date_2027-01-01",
+            "date_2027-01-02",
+            "date_2027-01-04",  # skips Sunday 3 Jan
+            "date_2027-01-05",  # rolled over so user always sees 7 open dates
+        ]
         assert d_rows[0]["title"] == "Tue, 29 Dec 2026"
 
-        # Step 2: Tap date_2026-12-29 -> WhatsApp receives Time Slot Interactive List (only free slots)
+        # Step 2: Tap date_2026-12-29 -> WhatsApp receives Time Slot Interactive List (clean body!)
         await handle_event(
             _wa_list_event("m_date", "date_2026-12-29", "Tue, 29 Dec 2026"),
             settings=settings,
@@ -1128,6 +1151,10 @@ async def test_whatsapp_interactive_date_and_time_list_selection_flow() -> None:
         assert recorded[1]["type"] == "interactive"
         assert recorded[1]["interactive"]["type"] == "list"
         assert recorded[1]["interactive"]["action"]["button"] == "Select Time"
+        assert (
+            recorded[1]["interactive"]["body"]["text"]
+            == "Please select a time slot on Tue, 29 Dec 2026 (IST):"
+        )
         time_sec = recorded[1]["interactive"]["action"]["sections"][0]
         assert time_sec["title"] == "Select Time Slot"
         t_rows = time_sec["rows"]
@@ -1159,7 +1186,7 @@ async def test_whatsapp_interactive_date_and_time_list_selection_flow() -> None:
         # Reschedule flow: date list -> tap date_2026-12-30 -> time list -> tap slot_14:00 -> rescheduled!
         rs1 = await engine.respond("whatsapp", "919876543210", "reschedule my booking")
         assert rs1.interactive_menu is not None
-        assert rs1.interactive_menu["button_text"] == "📅 Select Date"
+        assert rs1.interactive_menu["button_text"] == "Select Date"
         rs2 = await engine.respond(
             "whatsapp", "919876543210", "Wed, 30 Dec 2026", interactive_id="date_2026-12-30"
         )
@@ -1184,3 +1211,60 @@ async def test_whatsapp_interactive_date_and_time_list_selection_flow() -> None:
     assert ig2.send_exit_button is True
     ig3 = await engine.respond("instagram", "ig_menu_u", "1")
     assert "name" in ig3.reply.lower()
+
+
+@pytest.mark.asyncio
+async def test_reminder_handle_booking_change_does_not_duplicate_confirmation() -> None:
+    from datetime import timezone
+    from app.db import Database
+    from app.models import BookingDbRecord
+    from app.reminders import ReminderService
+
+    db = Database("sqlite:///:memory:")
+    db.init_schema()
+    now_utc = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+    start_utc = datetime(2026, 12, 29, 9, 30, tzinfo=timezone.utc)
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal, now_dt=datetime(2026, 12, 27, 17, 30, tzinfo=IST))
+    outcome = await svc.create_booking(
+        "whatsapp", "dup_chk", "Website Development", date(2026, 12, 29), time(15, 0), "Riya", "9876543210"
+    )
+    assert outcome.ok and outcome.booking is not None
+
+    with db.session() as sess:
+        sess.add(
+            BookingDbRecord(
+                booking_id=outcome.booking.booking_id,
+                event_id=outcome.booking.event_id,
+                platform="whatsapp",
+                chat_id="dup_chk",
+                customer_name="Riya",
+                customer_phone="+919876543210",
+                service="Website Development",
+                start_dt=start_utc,
+                end_dt=start_utc,
+                status="confirmed",
+                whatsapp_consent=True,
+            )
+        )
+
+    sent: list[str] = []
+
+    async def mock_wa(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(200, json={"messages": [{"id": "out.1"}]})
+
+    import httpx
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_wa)) as client:
+        rem = ReminderService(
+            settings=_make_settings(whatsapp_access_token="wa", whatsapp_phone_number_id="123"),
+            db=db,
+            http_client=client,
+            clock=lambda: now_utc,
+            use_scheduler=False,
+        )
+        await rem.handle_booking_change(outcome.booking, "confirmed")
+    db.dispose()
+    assert sent == []

@@ -184,7 +184,7 @@ def _build_date_selection_response(
     if platform == "whatsapp":
         rows = [
             {"id": f"date_{d.isoformat()}", "title": d.strftime("%a, %d %b %Y")}
-            for d in dates[:9]
+            for d in dates[:7]
         ]
         rows.append({"id": EXIT_BOOKING_ID, "title": "Exit Booking"})
         return FlowResponse(
@@ -193,14 +193,14 @@ def _build_date_selection_response(
             intent="booking",
             is_sales_lead=is_sales_lead,
             interactive_menu={
-                "button_text": "📅 Select Date",
+                "button_text": "Select Date",
                 "section_title": "Available Dates",
                 "rows": rows,
             },
         )
 
     numbered = "\n".join(
-        f"{idx}. {d.strftime('%a, %d %b %Y')}" for idx, d in enumerate(dates[:9], start=1)
+        f"{idx}. {d.strftime('%a, %d %b %Y')}" for idx, d in enumerate(dates[:7], start=1)
     )
     return FlowResponse(
         reply=f"{intro_text}\n{numbered}",
@@ -234,11 +234,8 @@ def _build_time_selection_response(
             for s in available_slots[:9]
         ]
         rows.append({"id": EXIT_BOOKING_ID, "title": "Exit Booking"})
-        body = intro_text
-        if len(available_slots) > 9:
-            body += _format_day_times(available_slots, tz)
         return FlowResponse(
-            reply=body,
+            reply=intro_text,
             new_pending_state=state,
             intent="booking",
             is_sales_lead=is_sales_lead,
@@ -628,7 +625,7 @@ async def _handle_book_step(
         if parsed_date is not None:
             ok_date, reason, _ = await booking_service.check_date(parsed_date)
             if not ok_date:
-                avail_dates = await booking_service.get_available_dates(limit=9)
+                avail_dates = await booking_service.get_available_dates(limit=7)
                 return _build_date_selection_response(
                     platform,
                     lang,
@@ -640,7 +637,7 @@ async def _handle_book_step(
             state["date"] = parsed_date.isoformat()
             state.pop("offered_dates", None)
         elif expecting == "date":
-            avail_dates = await booking_service.get_available_dates(limit=9)
+            avail_dates = await booking_service.get_available_dates(limit=7)
             return _build_date_selection_response(
                 platform,
                 lang,
@@ -667,7 +664,7 @@ async def _handle_book_step(
             avail_slots = await booking_service.get_available_slots_for_date(target_d)
             if not avail_slots:
                 state.pop("date", None)
-                avail_dates = await booking_service.get_available_dates(limit=9)
+                avail_dates = await booking_service.get_available_dates(limit=7)
                 return _build_date_selection_response(
                     platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
                 )
@@ -737,7 +734,7 @@ async def _handle_book_step(
         )
 
     if not state.get("date"):
-        avail_dates = await booking_service.get_available_dates(limit=9)
+        avail_dates = await booking_service.get_available_dates(limit=7)
         return _build_date_selection_response(
             platform,
             lang,
@@ -755,7 +752,7 @@ async def _handle_book_step(
         available_slots = await booking_service.get_available_slots_for_date(target_d)
         if not available_slots:
             state.pop("date", None)
-            avail_dates = await booking_service.get_available_dates(limit=9)
+            avail_dates = await booking_service.get_available_dates(limit=7)
             return _build_date_selection_response(
                 platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
             )
@@ -819,7 +816,7 @@ async def _handle_book_step(
             if not remaining:
                 state.pop("time", None)
                 state.pop("date", None)
-                avail_dates = await booking_service.get_available_dates(limit=9)
+                avail_dates = await booking_service.get_available_dates(limit=7)
                 return _build_date_selection_response(
                     platform, lang, state, avail_dates, _fully_booked_reply(target_d, lang)
                 )
@@ -857,12 +854,12 @@ async def _handle_book_step(
     slot_str = format_slot(rec.start_dt, rules.timezone)
     confirmation = _msg(
         lang,
-        f"Confirmed! Your booking is saved.\n"
+        f"Thank you! Your booking is confirmed.\n"
         f"• Booking ID: {rec.booking_id}\n"
         f"• Service: {rec.service}\n"
         f"• Slot: {slot_str}\n"
         f"• Name: {rec.customer_name}",
-        f"Confirm ho gaya! Aapki booking save ho gayi hai.\n"
+        f"Shukriya! Aapki booking confirm ho gayi hai.\n"
         f"• Booking ID: {rec.booking_id}\n"
         f"• Service: {rec.service}\n"
         f"• Slot: {slot_str}\n"
@@ -931,7 +928,7 @@ async def _handle_reschedule_step(
         if parsed_date is not None:
             ok_date, reason, _ = await booking_service.check_date(parsed_date)
             if not ok_date:
-                avail_dates = await booking_service.get_available_dates(limit=9)
+                avail_dates = await booking_service.get_available_dates(limit=7)
                 return _build_date_selection_response(
                     platform,
                     lang,
@@ -992,7 +989,7 @@ async def _handle_reschedule_step(
             platform, chat_id, state["booking_id"]
         )
         avail_dates = await booking_service.get_available_dates(
-            limit=9,
+            limit=7,
             exclude_event_id=existing.event_id if existing else None,
             exclude_booking_id=existing.booking_id if existing else None,
         )
@@ -1022,7 +1019,7 @@ async def _handle_reschedule_step(
         if not available_slots:
             state.pop("date", None)
             avail_dates = await booking_service.get_available_dates(
-                limit=9,
+                limit=7,
                 exclude_event_id=existing.event_id if existing else None,
                 exclude_booking_id=existing.booking_id if existing else None,
             )
@@ -1077,7 +1074,7 @@ async def _handle_reschedule_step(
             state.pop("time", None)
             state.pop("date", None)
             avail_dates = await booking_service.get_available_dates(
-                limit=9,
+                limit=7,
                 exclude_event_id=existing.event_id if existing else None,
                 exclude_booking_id=existing.booking_id if existing else None,
             )

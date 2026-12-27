@@ -24,11 +24,13 @@ from app.graph import BotEngine
 from app.guardrails import (
     EXIT_BOOKING_ID,
     EXIT_BUTTON_TITLE,
+    FOLLOW_UP_SERVICES_BODY,
     WELCOME_CLOSING_TEXT,
     WELCOME_GREETING_BODY,
     WHATSAPP_SERVICE_ROWS,
     WHATSAPP_SERVICE_TITLES_ONLY,
     apply_first_message_disclosure,
+    build_instagram_followup_services_message,
     build_instagram_welcome_message,
 )
 from app.messaging import (
@@ -104,6 +106,37 @@ async def _send_welcome_bundle(
             settings=settings,
             recipient_id=event.sender_id,
             body=build_instagram_welcome_message(),
+        )
+        if tracker is not None:
+            tracker.record("instagram", _extract_outbound_message_id("instagram", resp_ig))
+
+
+async def _send_followup_services_menu(
+    event: IncomingEvent,
+    settings: Settings,
+    http_client: httpx.AsyncClient,
+    tracker: OutboundEchoTracker | None,
+) -> None:
+    """Ask if the user needs any more services and show All Services (no greeting/fallback)."""
+    if event.platform == "whatsapp":
+        resp_list = await send_whatsapp_interactive_list(
+            client=http_client,
+            settings=settings,
+            to=event.sender_id,
+            body_text=FOLLOW_UP_SERVICES_BODY,
+            button_text="All Services",
+            section_title="LumiRaptors Services",
+            rows=list(WHATSAPP_SERVICE_ROWS),
+            phone_number_id=event.phone_number_id,
+        )
+        if tracker is not None:
+            tracker.record("whatsapp", _extract_outbound_message_id("whatsapp", resp_list))
+    elif event.platform == "instagram":
+        resp_ig = await send_instagram_text(
+            client=http_client,
+            settings=settings,
+            recipient_id=event.sender_id,
+            body=build_instagram_followup_services_message(),
         )
         if tracker is not None:
             tracker.record("instagram", _extract_outbound_message_id("instagram", resp_ig))
@@ -243,7 +276,7 @@ async def handle_event(
                 tracker.record("instagram", _extract_outbound_message_id("instagram", resp_data))
 
         if send_welcome_after:
-            await _send_welcome_bundle(event, settings, http_client, tracker)
+            await _send_followup_services_menu(event, settings, http_client, tracker)
     except MessagingError as exc:
         logger.error(
             "Failed to send reply platform=%s chat_id=%s message_id=%s error=%s",

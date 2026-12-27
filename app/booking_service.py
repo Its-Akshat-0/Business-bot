@@ -227,8 +227,8 @@ class BookingService:
 
     async def get_available_dates(
         self,
-        limit: int = 9,
-        max_search_days: int = 30,
+        limit: int = 7,
+        max_search_days: int = 60,
         exclude_event_id: str | None = None,
         exclude_booking_id: str | None = None,
     ) -> list[date]:

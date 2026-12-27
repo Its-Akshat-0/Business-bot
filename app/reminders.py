@@ -421,27 +421,40 @@ class ReminderService:
                     id=jid,
                 )
 
-    async def handle_booking_change(self, booking: BookingRecord, status: str) -> None:
-        """Schedule/cancel reminders and send confirmation after a booking change."""
+    async def handle_booking_change(
+        self,
+        booking: BookingRecord,
+        status: str,
+        send_confirmation: bool = False,
+    ) -> None:
+        """Schedule/cancel reminder jobs. Only send a separate confirmation if requested.
+
+        Interactive booking/reschedule/cancel turns already reply with ONE confirmation
+        message from booking_flow.py, so send_confirmation defaults to False to prevent
+        duplicate confirmation messages.
+        """
         start_utc = booking.start_dt.astimezone(timezone.utc)
         slot_key = start_utc.isoformat()
 
         if status == "confirmed":
             self._schedule_reminder_jobs(booking.booking_id, start_utc)
-            await self.send_booking_notification(
-                booking.booking_id, "confirm_created", slot_key
-            )
+            if send_confirmation:
+                await self.send_booking_notification(
+                    booking.booking_id, "confirm_created", slot_key
+                )
         elif status == "rescheduled":
             self.cancel_booking_jobs(booking.booking_id)
             self._schedule_reminder_jobs(booking.booking_id, start_utc)
-            await self.send_booking_notification(
-                booking.booking_id, "confirm_rescheduled", slot_key
-            )
+            if send_confirmation:
+                await self.send_booking_notification(
+                    booking.booking_id, "confirm_rescheduled", slot_key
+                )
         elif status == "cancelled":
             self.cancel_booking_jobs(booking.booking_id)
-            await self.send_booking_notification(
-                booking.booking_id, "confirm_cancelled", slot_key
-            )
+            if send_confirmation:
+                await self.send_booking_notification(
+                    booking.booking_id, "confirm_cancelled", slot_key
+                )
 
     async def catch_up_on_startup(self) -> int:
         """After restart, send missed reminders ONLY for future bookings (never twice)."""
