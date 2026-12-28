@@ -32,7 +32,8 @@ def _make_settings(**overrides: Any) -> Settings:
         "wa_tpl_booking_reminder": "lumiraptors_booking_reminder",
         "wa_tpl_booking_rescheduled": "lumiraptors_booking_rescheduled",
         "wa_tpl_booking_cancelled": "lumiraptors_booking_cancelled",
-        "reminder_hours_before": "24,1",
+        "reminder_hours_before": "1",
+        "reminder_repeat_hours": 24.0,
     }
     defaults.update(overrides)
     return Settings(_env_file=None, **defaults)
@@ -63,23 +64,25 @@ def _seed_booking(
     start_dt: datetime,
     status: str = "confirmed",
     whatsapp_consent: bool = False,
+    created_at: datetime | None = None,
 ) -> None:
+    kwargs: dict[str, Any] = {
+        "booking_id": booking_id,
+        "event_id": f"ev-{booking_id}",
+        "platform": platform,
+        "chat_id": chat_id,
+        "customer_name": "Aarav Sharma",
+        "customer_phone": phone,
+        "service": "Website Development",
+        "start_dt": start_dt,
+        "end_dt": start_dt + timedelta(minutes=30),
+        "status": status,
+        "whatsapp_consent": whatsapp_consent,
+    }
+    if created_at is not None:
+        kwargs["created_at"] = created_at
     with db.session() as sess:
-        sess.add(
-            BookingDbRecord(
-                booking_id=booking_id,
-                event_id=f"ev-{booking_id}",
-                platform=platform,
-                chat_id=chat_id,
-                customer_name="Aarav Sharma",
-                customer_phone=phone,
-                service="Website Development",
-                start_dt=start_dt,
-                end_dt=start_dt + timedelta(minutes=30),
-                status=status,
-                whatsapp_consent=whatsapp_consent,
-            )
-        )
+        sess.add(BookingDbRecord(**kwargs))
 
 
 def _seed_last_msg(db: Database, platform: str, chat_id: str, ts: datetime) -> None:
@@ -149,13 +152,36 @@ async def test_startup_catchup_future_only_and_never_duplicates() -> None:
     client = _mock_http(recorded)
 
     # Past appointment -> must NEVER send missed reminder
-    _seed_booking(db, "LR-PAST", "whatsapp", "919800000001", "+919800000001", now - timedelta(hours=2))
+    _seed_booking(
+        db,
+        "LR-PAST",
+        "whatsapp",
+        "919800000001",
+        "+919800000001",
+        now - timedelta(hours=2),
+        created_at=now - timedelta(days=2),
+    )
     # Cancelled future appointment -> must NEVER send missed reminder
     _seed_booking(
-        db, "LR-CANC", "whatsapp", "919800000002", "+919800000002", now + timedelta(hours=3), status="cancelled"
+        db,
+        "LR-CANC",
+        "whatsapp",
+        "919800000002",
+        "+919800000002",
+        now + timedelta(minutes=45),
+        status="cancelled",
+        created_at=now - timedelta(days=2),
     )
-    # Confirmed future appointment (10h from now -> 24h reminder missed, 1h reminder still future!)
-    _seed_booking(db, "LR-FUT", "whatsapp", "919800000003", "+919800000003", now + timedelta(hours=10))
+    # Confirmed future appointment 45 min away -> final 1-hour reminder due once!
+    _seed_booking(
+        db,
+        "LR-FUT",
+        "whatsapp",
+        "919800000003",
+        "+919800000003",
+        now + timedelta(minutes=45),
+        created_at=now - timedelta(days=2),
+    )
 
     svc = ReminderService(
         settings=_make_settings(),
@@ -175,6 +201,7 @@ async def test_startup_catchup_future_only_and_never_duplicates() -> None:
     assert second_catchup == 0
     assert len(recorded) == 1
     assert recorded[0][1]["to"] == "919800000003"
+    assert recorded[0][1]["type"] == "template"
 
 
 @pytest.mark.asyncio
@@ -259,7 +286,7 @@ async def test_apscheduler_sqlalchemy_jobstore_schedules_and_cancels(tmp_path: P
     _seed_booking(db, "LR-SCH1", "whatsapp", "919876543210", "+919876543210", future_start)
 
     svc = ReminderService(
-        settings=_make_settings(),
+        settings=_make_settings(reminder_hours_before="24,1"),
         db=db,
         http_client=client,
         clock=lambda: now,
@@ -267,13 +294,133 @@ async def test_apscheduler_sqlalchemy_jobstore_schedules_and_cancels(tmp_path: P
     )
     svc.start()
     try:
-        svc._schedule_reminder_jobs("LR-SCH1", future_start)
         assert svc._scheduler is not None
-        assert len(svc._scheduler.get_jobs()) == 2  # 24h and 1h reminders
+        assert svc._scheduler.get_job("lr_periodic_reminder_sweep") is not None
+        svc._schedule_reminder_jobs("LR-SCH1", future_start)
+        assert len(svc._scheduler.get_jobs()) == 3  # 24h + 1h + 15m periodic sweep
 
         svc.cancel_booking_jobs("LR-SCH1")
-        assert len(svc._scheduler.get_jobs()) == 0
+        # Only the shared periodic sweep remains
+        assert [j.id for j in svc._scheduler.get_jobs()] == ["lr_periodic_reminder_sweep"]
     finally:
         svc.shutdown()
         await client.aclose()
         db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_repeating_daily_and_final_one_hour_reminders_lifecycle() -> None:
+    t0 = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    start_dt = t0 + timedelta(days=3)  # 72 hours away
+    current_time = [t0]
+
+    db = _make_db()
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    client = _mock_http(recorded)
+
+    # Booking 3 days away on WhatsApp (no recent customer message -> outside 24h window -> template!)
+    _seed_booking(
+        db,
+        "LR-3DAY",
+        "whatsapp",
+        "919876543210",
+        "+919876543210",
+        start_dt,
+        created_at=t0,
+    )
+    # Booking 3 days away on Instagram with active DM window
+    _seed_booking(
+        db,
+        "LR-IG3D",
+        "instagram",
+        "ig_3d",
+        "+919876543211",
+        start_dt,
+        whatsapp_consent=False,
+        created_at=t0,
+    )
+    _seed_last_msg(db, "instagram", "ig_3d", t0 + timedelta(days=3))  # keep IG 24h window open
+
+    svc = ReminderService(
+        settings=_make_settings(reminder_hours_before="1", reminder_repeat_hours=24.0),
+        db=db,
+        http_client=client,
+        clock=lambda: current_time[0],
+        use_scheduler=False,
+    )
+
+    # 1) T0 + 1h: < 24h since creation -> 0 reminders
+    current_time[0] = t0 + timedelta(hours=1)
+    assert await svc.process_due_reminders() == 0
+
+    # 2) T0 + 24h: 1st daily reminder fires for BOTH WA (template) and IG (DM)
+    current_time[0] = t0 + timedelta(hours=24)
+    assert await svc.process_due_reminders() == 2
+    assert await svc.process_due_reminders() == 0  # immediate re-run -> zero duplicates!
+    assert len(recorded) == 2
+    assert recorded[0][1]["type"] == "template"
+    assert recorded[0][1]["template"]["name"] == "lumiraptors_booking_reminder"
+    assert "coming up" in recorded[1][1]["message"]["text"].lower()
+
+    # 3) T0 + 48h: 2nd daily reminder fires for both
+    current_time[0] = t0 + timedelta(hours=48)
+    assert await svc.process_due_reminders() == 2
+    assert await svc.process_due_reminders() == 0
+    assert len(recorded) == 4
+
+    # 4) T0 + 71h 15m (45 min before start): final 1-hour reminder fires exactly ONCE for both
+    current_time[0] = t0 + timedelta(hours=71, minutes=15)
+    assert await svc.process_due_reminders() == 2
+    assert await svc.process_due_reminders() == 0
+    assert len(recorded) == 6
+    with db.session() as sess:
+        rec = sess.execute(
+            __import__("sqlalchemy").select(BookingDbRecord).where(BookingDbRecord.booking_id == "LR-3DAY")
+        ).scalar_one()
+        assert rec.one_hour_reminder_sent is True
+        assert rec.last_daily_reminder_at is not None
+
+    # 5) T0 + 72h (appointment start reached): stops completely
+    current_time[0] = start_dt
+    assert await svc.process_due_reminders() == 0
+    assert len(recorded) == 6
+
+    await client.aclose()
+    db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_repeat_hours_zero_disables_daily_but_keeps_final_one_hour() -> None:
+    t0 = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    start_dt = t0 + timedelta(days=3)
+    current_time = [t0 + timedelta(hours=24)]
+
+    db = _make_db()
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    client = _mock_http(recorded)
+
+    _seed_booking(
+        db,
+        "LR-NOREP",
+        "whatsapp",
+        "919876543210",
+        "+919876543210",
+        start_dt,
+        created_at=t0,
+    )
+    svc = ReminderService(
+        settings=_make_settings(reminder_hours_before="1", reminder_repeat_hours=0.0),
+        db=db,
+        http_client=client,
+        clock=lambda: current_time[0],
+        use_scheduler=False,
+    )
+
+    assert await svc.process_due_reminders() == 0  # daily disabled!
+    current_time[0] = start_dt - timedelta(minutes=30)
+    assert await svc.process_due_reminders() == 1  # final 1h still fires once
+    assert await svc.process_due_reminders() == 0
+    assert len(recorded) == 1
+
+    await client.aclose()
+    db.dispose()

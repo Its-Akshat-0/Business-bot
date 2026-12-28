@@ -13,7 +13,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -76,8 +76,32 @@ class Database:
         import app.models  # noqa: F401
 
         Base.metadata.create_all(bind=self.engine)
+        self._ensure_reminder_columns()
         backend = "sqlite" if self.url.startswith("sqlite") else "postgresql"
         logger.info("Database schema initialized backend=%s", backend)
+
+    def _ensure_reminder_columns(self) -> None:
+        """Idempotently add new reminder tracking columns on existing bookings tables."""
+        inspector = inspect(self.engine)
+        if "bookings" not in inspector.get_table_names():
+            return
+        existing_cols = {col["name"] for col in inspector.get_columns("bookings")}
+        is_sqlite = self.url.startswith("sqlite")
+        stmts: list[str] = []
+        if "last_daily_reminder_at" not in existing_cols:
+            ts_type = "DATETIME" if is_sqlite else "TIMESTAMP WITH TIME ZONE"
+            stmts.append(f"ALTER TABLE bookings ADD COLUMN last_daily_reminder_at {ts_type}")
+        if "one_hour_reminder_sent" not in existing_cols:
+            bool_default = "0" if is_sqlite else "FALSE"
+            stmts.append(
+                f"ALTER TABLE bookings ADD COLUMN one_hour_reminder_sent BOOLEAN NOT NULL DEFAULT {bool_default}"
+            )
+        if not stmts:
+            return
+        with self.engine.begin() as conn:
+            for stmt in stmts:
+                conn.execute(text(stmt))
+        logger.info("Migrated bookings table with reminder tracking columns: %s", stmts)
 
     @contextmanager
     def session(self) -> Iterator[Session]:

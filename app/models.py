@@ -101,6 +101,12 @@ class BookingDbRecord(Base):
     status: Mapped[str] = mapped_column(String(32), default="confirmed", nullable=False)
     whatsapp_consent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     sheet_synced: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_daily_reminder_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    one_hour_reminder_sent: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )

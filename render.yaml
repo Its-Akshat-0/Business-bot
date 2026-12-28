@@ -33,7 +33,9 @@ services:
       - key: WA_TPL_BOOKING_CANCELLED
         value: lumiraptors_booking_cancelled
       - key: REMINDER_HOURS_BEFORE
-        value: "24,1"
+        value: "1"
+      - key: REMINDER_REPEAT_HOURS
+        value: "24"
       - key: META_VERIFY_TOKEN
         sync: false
       - key: META_APP_SECRET

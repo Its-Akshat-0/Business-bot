@@ -66,7 +66,8 @@ class Settings(BaseSettings):
     wa_tpl_booking_reminder: str = Field(default="lumiraptors_booking_reminder")
     wa_tpl_booking_rescheduled: str = Field(default="lumiraptors_booking_rescheduled")
     wa_tpl_booking_cancelled: str = Field(default="lumiraptors_booking_cancelled")
-    reminder_hours_before: str = Field(default="24,1")
+    reminder_hours_before: str = Field(default="1")
+    reminder_repeat_hours: float = Field(default=24.0)
 
     # Server
     port: int = Field(default=8000)

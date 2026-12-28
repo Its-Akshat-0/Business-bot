@@ -12,6 +12,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -68,6 +69,14 @@ async def run_reminder_job(
     )
 
 
+async def run_periodic_reminder_sweep() -> None:
+    """Top-level picklable 15-minute sweep executed by APScheduler."""
+    if _ACTIVE_REMINDER_SERVICE is None:
+        logger.warning("Periodic reminder sweep fired without active service")
+        return
+    await _ACTIVE_REMINDER_SERVICE.process_due_reminders()
+
+
 def parse_reminder_offsets_hours(raw: str) -> list[float]:
     offsets: list[float] = []
     for part in (raw or "").split(","):
@@ -80,7 +89,7 @@ def parse_reminder_offsets_hours(raw: str) -> list[float]:
                 offsets.append(val)
         except ValueError:
             logger.warning("Ignoring invalid REMINDER_HOURS_BEFORE value: %r", cleaned)
-    return sorted(set(offsets), reverse=True) or [24.0, 1.0]
+    return sorted(set(offsets), reverse=True) or [1.0]
 
 
 def _reminder_type_for_hours(hours: float) -> str:
@@ -121,6 +130,12 @@ def _build_freeform_text(
         return (
             f"Hi {name}, your LumiRaptors consultation for {service} scheduled on "
             f"{date_str} at {time_str} (IST) (Booking ID: {booking_id}) has been cancelled."
+        )
+    if reminder_type == "remind_daily":
+        return (
+            f"Reminder: Hi {name}, your LumiRaptors consultation for {service} is coming up on "
+            f"{date_str} at {time_str} (IST). Booking ID: {booking_id}. "
+            "Reply here if you need to reschedule or cancel."
         )
     return (
         f"Hi {name}, reminder for your LumiRaptors consultation for {service} on "
@@ -170,6 +185,9 @@ class ReminderService:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._alert_callback = alert_callback
         self._offsets_hours = parse_reminder_offsets_hours(settings.reminder_hours_before)
+        self._final_reminder_hours = min(self._offsets_hours)
+        self._repeat_hours = max(0.0, float(settings.reminder_repeat_hours))
+        self._sweep_lock = asyncio.Lock()
         self._scheduler: AsyncIOScheduler | None = None
         if use_scheduler:
             self._scheduler = AsyncIOScheduler(
@@ -187,13 +205,21 @@ class ReminderService:
         return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
     def start(self) -> None:
-        """Start APScheduler and register this service as the active job target."""
+        """Start APScheduler, register active target, and schedule 15-min reminder sweep."""
         set_active_reminder_service(self)
         if self._scheduler is not None and not self._scheduler.running:
             self._scheduler.start()
+            self._scheduler.add_job(
+                run_periodic_reminder_sweep,
+                trigger="interval",
+                minutes=15,
+                id="lr_periodic_reminder_sweep",
+                replace_existing=True,
+            )
             logger.info(
-                "APScheduler started with SQLAlchemyJobStore offsets_h=%s",
-                self._offsets_hours,
+                "APScheduler started with SQLAlchemyJobStore final_h=%s repeat_h=%s sweep=15m",
+                self._final_reminder_hours,
+                self._repeat_hours,
             )
 
     def shutdown(self) -> None:
@@ -444,6 +470,7 @@ class ReminderService:
                 )
         elif status == "rescheduled":
             self.cancel_booking_jobs(booking.booking_id)
+            self._reset_reminder_flags(booking.booking_id)
             self._schedule_reminder_jobs(booking.booking_id, start_utc)
             if send_confirmation:
                 await self.send_booking_notification(
@@ -456,39 +483,120 @@ class ReminderService:
                     booking.booking_id, "confirm_cancelled", slot_key
                 )
 
-    async def catch_up_on_startup(self) -> int:
-        """After restart, send missed reminders ONLY for future bookings (never twice)."""
-        now_utc = self._now_utc()
-        sent_count = 0
-
+    def _reset_reminder_flags(self, booking_id: str) -> None:
+        normalized_id = normalize_booking_id(booking_id)
         with self._db.session() as sess:
-            rows = sess.execute(
-                select(BookingDbRecord).where(
-                    BookingDbRecord.status.in_(("confirmed", "rescheduled"))
-                )
-            ).scalars().all()
-            future_bookings = []
-            for r in rows:
-                s_dt = r.start_dt
-                if s_dt.tzinfo is None:
-                    s_dt = s_dt.replace(tzinfo=timezone.utc)
-                if s_dt > now_utc:
-                    future_bookings.append((r.booking_id, s_dt))
+            rec = sess.execute(
+                select(BookingDbRecord).where(BookingDbRecord.booking_id == normalized_id)
+            ).scalar_one_or_none()
+            if rec is not None:
+                rec.last_daily_reminder_at = None
+                rec.one_hour_reminder_sent = False
 
-        for booking_id, start_utc in future_bookings:
-            slot_key = start_utc.isoformat()
-            for hours in self._offsets_hours:
-                r_type = _reminder_type_for_hours(hours)
-                fire_at = start_utc - timedelta(hours=hours)
-                if fire_at <= now_utc < start_utc:
-                    if await self.send_booking_notification(booking_id, r_type, slot_key):
-                        sent_count += 1
-                elif fire_at > now_utc:
-                    self._schedule_reminder_jobs(booking_id, start_utc)
+    def _mark_daily_reminder_sent(self, booking_id: str, sent_at: datetime) -> None:
+        normalized_id = normalize_booking_id(booking_id)
+        with self._db.session() as sess:
+            rec = sess.execute(
+                select(BookingDbRecord).where(BookingDbRecord.booking_id == normalized_id)
+            ).scalar_one_or_none()
+            if rec is not None:
+                rec.last_daily_reminder_at = sent_at
 
-        logger.info(
-            "Startup reminder catch-up completed future_bookings=%d missed_sent=%d",
-            len(future_bookings),
-            sent_count,
-        )
-        return sent_count
+    def _mark_one_hour_reminder_sent(self, booking_id: str) -> None:
+        normalized_id = normalize_booking_id(booking_id)
+        with self._db.session() as sess:
+            rec = sess.execute(
+                select(BookingDbRecord).where(BookingDbRecord.booking_id == normalized_id)
+            ).scalar_one_or_none()
+            if rec is not None:
+                rec.one_hour_reminder_sent = True
+
+    async def process_due_reminders(self) -> int:
+        """Evaluate all upcoming confirmed/rescheduled bookings and send due reminders.
+
+        Rules:
+        - Skip cancelled bookings or bookings already started (now >= appointment_start).
+        - Final reminder: if 0 < (start - now) <= final_hours (default 1h) and
+          one_hour_reminder_sent is False -> send final reminder & set flag True.
+        - Repeating reminder: if (start - now) > final_hours and REMINDER_REPEAT_HOURS > 0 ->
+          send daily reminder if last_daily_reminder_at is empty (and >= repeat_hours since
+          booking creation) OR (now - last_daily_reminder_at) >= repeat_hours; immediately
+          update last_daily_reminder_at = now.
+        """
+        async with self._sweep_lock:
+            now_utc = self._now_utc()
+            final_window = timedelta(hours=self._final_reminder_hours)
+            final_r_type = _reminder_type_for_hours(self._final_reminder_hours)
+            repeat_delta = timedelta(hours=self._repeat_hours) if self._repeat_hours > 0 else None
+            sent_count = 0
+
+            with self._db.session() as sess:
+                rows = sess.execute(
+                    select(BookingDbRecord).where(
+                        BookingDbRecord.status.in_(("confirmed", "rescheduled"))
+                    )
+                ).scalars().all()
+                candidates: list[
+                    tuple[str, datetime, datetime, datetime | None, bool]
+                ] = []
+                for r in rows:
+                    s_dt = r.start_dt
+                    if s_dt.tzinfo is None:
+                        s_dt = s_dt.replace(tzinfo=timezone.utc)
+                    if s_dt <= now_utc:
+                        continue
+                    c_dt = r.created_at
+                    if c_dt.tzinfo is None:
+                        c_dt = c_dt.replace(tzinfo=timezone.utc)
+                    last_dt = r.last_daily_reminder_at
+                    if last_dt is not None and last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    candidates.append(
+                        (
+                            r.booking_id,
+                            s_dt,
+                            c_dt,
+                            last_dt,
+                            bool(r.one_hour_reminder_sent),
+                        )
+                    )
+
+            for booking_id, start_utc, created_utc, last_daily_utc, one_h_sent in candidates:
+                remaining = start_utc - now_utc
+                if remaining <= timedelta(0):
+                    continue
+
+                if remaining <= final_window:
+                    if not one_h_sent:
+                        sent = await self.send_booking_notification(
+                            booking_id, final_r_type, start_utc.isoformat()
+                        )
+                        if sent:
+                            self._mark_one_hour_reminder_sent(booking_id)
+                            sent_count += 1
+                    continue
+
+                if repeat_delta is not None:
+                    ref_dt = last_daily_utc if last_daily_utc is not None else created_utc
+                    if (now_utc - ref_dt) >= repeat_delta:
+                        # Unique key per repeat cycle prevents duplicate sends within a sweep.
+                        cycle_key = (
+                            f"{start_utc.isoformat()}|daily|{int(now_utc.timestamp() // 60)}"
+                        )
+                        sent = await self.send_booking_notification(
+                            booking_id, "remind_daily", cycle_key
+                        )
+                        if sent:
+                            self._mark_daily_reminder_sent(booking_id, now_utc)
+                            sent_count += 1
+
+            logger.info(
+                "Reminder sweep completed future_bookings=%d sent=%d",
+                len(candidates),
+                sent_count,
+            )
+            return sent_count
+
+    async def catch_up_on_startup(self) -> int:
+        """After restart, immediately evaluate due reminders for future bookings."""
+        return await self.process_due_reminders()
