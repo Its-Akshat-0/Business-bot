@@ -229,9 +229,9 @@ def create_app(
         lifespan=lifespan,
     )
 
-    @application.get("/health")
+    @application.api_route("/health", methods=["GET", "HEAD"])
     async def health() -> dict[str, str]:
-        """Lightweight liveness check. Must NEVER touch the database."""
+        """Lightweight liveness check (GET & HEAD). Must NEVER touch the database."""
         return {"status": "ok"}
 
     def _verify_challenge(

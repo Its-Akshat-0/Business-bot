@@ -158,9 +158,11 @@ async def test_health_does_not_touch_db() -> None:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            resp = await client.get("/health")
-    assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
+            resp_get = await client.get("/health")
+            resp_head = await client.head("/health")
+    assert resp_get.status_code == 200
+    assert resp_get.json() == {"status": "ok"}
+    assert resp_head.status_code == 200
 
 
 @pytest.mark.asyncio
